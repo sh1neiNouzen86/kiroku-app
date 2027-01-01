@@ -1021,7 +1021,8 @@ dependencies = [
 
 [[package]]
 name = "kuro-ui"
-version = "0.1.0"
+version = "0.2.0"
+source = "git+https://github.com/sh1neiNouzen86/kuro-ui.git?tag=v0.2.0#ac0dbdd0023ade5efacb614e9e929ba38f000a04"
 dependencies = [
  "cosmic-text",
  "serde",

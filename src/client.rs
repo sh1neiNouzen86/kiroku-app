@@ -372,7 +372,46 @@ fn home_dir() -> PathBuf {
     std::env::var("HOME")
         .or_else(|_| std::env::var("USERPROFILE"))
         .map(PathBuf::from)
-        .unwrap_or_else(|_| PathBuf::from("/tmp"))
+        .unwrap_or_else(|_| std::env::temp_dir())
+}
+
+pub fn resolve_web_url(
+    active_hub: &str,
+    web_env: Option<&str>,
+    hub_env: Option<&str>,
+    listen_env: Option<&str>,
+) -> Option<String> {
+    if active_hub != LOCAL_ABI_URI {
+        let trimmed = active_hub.trim().trim_end_matches('/');
+        if !trimmed.is_empty() {
+            return Some(trimmed.to_string());
+        }
+    }
+    if let Some(u) = web_env.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(u.trim_end_matches('/').to_string());
+    }
+    if let Some(u) = hub_env
+        .map(str::trim)
+        .filter(|s| !s.is_empty() && *s != LOCAL_ABI_URI)
+    {
+        return Some(u.trim_end_matches('/').to_string());
+    }
+    if let Some(addr) = listen_env.map(str::trim).filter(|s| !s.is_empty()) {
+        if addr.starts_with("http://") || addr.starts_with("https://") {
+            return Some(addr.trim_end_matches('/').to_string());
+        }
+        return Some(format!("http://{}", addr.trim_end_matches('/')));
+    }
+    None
+}
+
+pub fn web_ui_url(active_hub: &str) -> Option<String> {
+    resolve_web_url(
+        active_hub,
+        std::env::var("KIROKU_WEB_URL").ok().as_deref(),
+        std::env::var("KIROKU_HUB_URL").ok().as_deref(),
+        std::env::var("KIROKU_LISTEN").ok().as_deref(),
+    )
 }
 
 pub fn local_db_path() -> PathBuf {
@@ -3119,5 +3158,26 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session_tombstones", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tombstones, 2);
+    }
+
+    #[test]
+    fn resolves_web_ui_url_without_hardcoded_default() {
+        assert_eq!(resolve_web_url(LOCAL_ABI_URI, None, None, None), None);
+        assert_eq!(
+            resolve_web_url(LOCAL_ABI_URI, Some("https://ui.example.com/"), None, None),
+            Some("https://ui.example.com".into())
+        );
+        assert_eq!(
+            resolve_web_url(LOCAL_ABI_URI, None, Some("http://hub.example:9000/"), None),
+            Some("http://hub.example:9000".into())
+        );
+        assert_eq!(
+            resolve_web_url(LOCAL_ABI_URI, None, Some(LOCAL_ABI_URI), Some("0.0.0.0:9999")),
+            Some("http://0.0.0.0:9999".into())
+        );
+        assert_eq!(
+            resolve_web_url("https://peer.example:5443/", None, None, None),
+            Some("https://peer.example:5443".into())
+        );
     }
 }

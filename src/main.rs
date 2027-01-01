@@ -5,9 +5,9 @@ use blocks::{parse_event, ParsedEvent, RenderBlock};
 use client::{
     format_compact_int, format_hms, format_latency_us, format_micros_usd, format_relative_time,
     load_local_snapshot_sync, local_cluster_name, query_terms, read_from_clipboard,
-    sanitize_single_line, search_local_session_events_sync, truncate_chars, BurnSummary, EventItem,
-    HubWorker, MemoryItem, PeerItem, PricingInfo, ScopeFacets, SessionItem, WorkerCmd,
-    WorkerEvent, LOCAL_ABI_URI,
+    sanitize_single_line, search_local_session_events_sync, truncate_chars, web_ui_url,
+    BurnSummary, EventItem, HubWorker, MemoryItem, PeerItem, PricingInfo, ScopeFacets, SessionItem,
+    WorkerCmd, WorkerEvent, LOCAL_ABI_URI,
 };
 use kuro_ui::{
     anim_id, run, Breakpoint, ButtonVariant, Canvas, ChromeStyle, Color, FrameInfo, IconKind,
@@ -836,12 +836,13 @@ impl KirokuDesktop {
             self.trigger_refresh();
         }
         if ui.button(b3[2], "Web UI", ButtonVariant::Ghost) {
-            let web_url = if self.active_hub_url == LOCAL_ABI_URI {
-                "http://127.0.0.1:8787"
+            if let Some(web_url) = web_ui_url(&self.active_hub_url) {
+                let _ = Command::new("xdg-open").arg(&web_url).spawn();
             } else {
-                self.active_hub_url.as_str()
-            };
-            let _ = Command::new("xdg-open").arg(web_url).spawn();
+                self.status_msg =
+                    "Set KIROKU_WEB_URL, KIROKU_HUB_URL, or KIROKU_LISTEN to open Web UI".into();
+                self.status_is_err = false;
+            }
         }
 
         // Row 2: Turns · Tools · Errors · Tokens In · Tokens Out · Cache Read · Est. Cost   |   Transport · Latency
