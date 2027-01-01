@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=Kiroku
+Name[da]=Kiroku
+Comment=Local and clustered AI agent session chronicle
+Comment[da]=Lokal og klynget oversigt over AI-agentsessioner
+Exec=kiroku-app %f
+Icon=kiroku-app
+Terminal=false
+Categories=Development;Utility;
+StartupWMClass=kiroku-app

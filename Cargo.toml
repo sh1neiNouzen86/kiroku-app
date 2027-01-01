@@ -1,0 +1,25 @@
+[package]
+name = "kiroku-app"
+version = "0.2.0"
+edition = "2021"
+license = "MIT"
+authors = ["sh1neiNouzen86"]
+description = "Native local and clustered desktop app for Kiroku built on kuro-ui with direct SQLite WAL ABI"
+
+[[bin]]
+name = "kiroku-app"
+path = "src/main.rs"
+
+[dependencies]
+kuro-ui = { path = "../kuro-ui/crates/kuro-ui" }
+reqwest = { version = "0.12", default-features = false, features = ["blocking", "json", "rustls-tls"] }
+rusqlite = { version = "0.34", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+toml = "0.8"
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = "symbols"
