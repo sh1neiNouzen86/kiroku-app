@@ -1,27 +1,8 @@
 # 記 Kiroku App (記録)
 
-Native local and clustered desktop client for **[Kiroku (`sh1neiNouzen86/kiroku`)](https://github.com/sh1neiNouzen86/kiroku)**, built on [`kuro-ui`](https://github.com/sh1neiNouzen86/kuro-ui) (`v0.2.0`) with direct SQLite WAL ABI access, shared query parsing (`kiroku-search`), and signed auto-updates via [`kuro-update`](https://github.com/sh1neiNouzen86/kuro-update) (`v0.1.0`).
+Native local and clustered desktop client for **Kiroku** — cross-agent session & memory curation (organize, alter, fork, combine, clean, nuke with tombstones), git provenance (`why`), deterministic handoff briefs, and MCP collective memory — built on [`kuro-ui`](https://github.com/sh1neiNouzen86/kuro-ui) (`v0.2.0`) with direct SQLite WAL ABI access, shared query parsing (`kiroku-search`), and signed auto-updates via [`kuro-update`](https://github.com/sh1neiNouzen86/kuro-update) (`v0.1.0`).
 
-Reads the same local SQLite WAL database populated by `kiroku-ship` (zero loopback HTTP for local reads) and connects to remote `kirokud` cluster hubs over HTTP.
-
-## Ecosystem Fit (`kiroku` + `kiroku-app`)
-
-| Repo / Crate | Role |
-| --- | --- |
-| **`kiroku`** (`kirokud`, `kiroku-ship`, `kiroku`, `kiroku-core`, `kiroku-store`, `kiroku-adapters`, `web/`, `k8s/`) | Self-hosted hub (`axum` + SQLite WAL + FTS5 + `/v1/stream` + `/mcp`), incremental edge collector (**Codex**, **OpenCode**, **Claude Code**, **Antigravity**, **Pi**, and agent memories with mandatory secret redaction), CLI, React SPA, and Kubernetes manifests |
-| **`kiroku-app/crates/kiroku-search`** | Pure Rust query/regex/tag/FTS5 library crate (zero UI, SQLite, or HTTP deps) shared cleanly as a git dependency |
-| **`kiroku-app/crates/kiroku-app`** | Native desktop app (`kuro-ui` + `kuro-update` + direct `rusqlite` WAL ABI + remote hub client) |
-
-### Sharing `kiroku-search` with `kiroku`
-
-`kiroku-app` is kept separate from `kiroku` so the public desktop client can version and release independently while `kiroku` consumes the shared query engine directly:
-
-```toml
-[dependencies]
-kiroku-search = { git = "https://github.com/sh1neiNouzen86/kiroku-app.git", tag = "v0.2.0" }
-```
-
-If both repos are later colocated in a single Cargo workspace monorepo, `crates/kiroku-search` and `crates/kiroku-app` move in verbatim as workspace members.
+Reads the local SQLite WAL store (`~/.local/share/kiroku/kiroku.db`) populated by `kiroku-ship` with zero loopback HTTP, and optionally switches to remote `kirokud` cluster hubs over HTTP.
 
 ## Workspace Layout
 
@@ -50,15 +31,24 @@ kiroku-app/
 └── .github/workflows/release.yml
 ```
 
-## Desktop Features
+### Using `kiroku-search` as a Library
 
-- **Direct SQLite WAL ABI + Multi-Cluster Hubs:** Sub-millisecond local reads against `~/.local/share/kiroku/kiroku.db` (`kiroku-ship` output) alongside live switching to configured `kirokud` peer hubs (`Cluster & Themes`).
-- **Session & Memory Curation:** Inspect formatted **Blocks** or raw **JSONL**, pin, fork, combine, generate deterministic handoff briefs, and nuke with tombstones (`session_tombstones` / `memory_tombstones` so `kiroku-ship` won't re-ingest).
+`crates/kiroku-search` has zero UI, SQLite, or HTTP dependencies and can be consumed directly as a git dependency by any Rust CLI, daemon, or tool:
+
+```toml
+[dependencies]
+kiroku-search = { git = "https://github.com/sh1neiNouzen86/kiroku-app.git", tag = "v0.2.0" }
+```
+
+## Features
+
+- **Direct SQLite WAL ABI + Multi-Cluster Hubs:** Sub-millisecond local reads against `~/.local/share/kiroku/kiroku.db` alongside live switching to configured `kirokud` peer hubs (`Cluster & Themes`).
+- **Session & Memory Curation:** Inspect formatted **Blocks** or raw **JSONL**, organize, pin, fork, combine, clean, generate deterministic handoff briefs, and nuke with tombstones (`session_tombstones` / `memory_tombstones` so collectors won't re-ingest).
 - **Active-Session Nuke Guard:** Sessions with `status == "running"` (or listed in comma-separated `KIROKU_ACTIVE_SESSION_ID`) are protected at both the SQLite transaction layer and UI (`In Use` replaces `Nuke` on live sessions; bulk nuke skips them and reports exact deleted/skipped counts).
 - **Transcript Direction Toggle (`Oldest` / `Newest`):** Flip chronological order right from the transcript header (`D` shortcut) with true latest-event paging, synced across `Blocks`, `JSONL`, search, and match jumps.
 - **Grok-Style Timeline Marker Rail:** Slim right-edge tick rail for `user` turns, `error` events, and in-session search matches, with viewport highlight, hover preview tooltip (`#seq · ROLE · HH:MM:SS` + excerpt), and click-to-jump.
 - **Unified Search (`kiroku-search`):** Shared across Sessions, Memories, In-Session Find, and highlight spans.
-- **Soft Model Pricing (`pricing.toml`):** Matches `kiroku` — rates are never hardcoded or version-controlled. Displays costs from your untracked `~/.config/kiroku/pricing.toml` (scaffolded via `kiroku pricing download`).
+- **Soft Model Pricing (`pricing.toml`):** Rates are never hardcoded or version-controlled. Displays token/cost estimates from your untracked `~/.config/kiroku/pricing.toml` (e.g., generated via `kiroku pricing download`).
 - **Themes:** `Omatsuri Sumi`, `Omatsuri Washi`, `Zed Dark`, `Win10 Fluent Dark`, `Win10 Fluent Light`, and `System Fluent Auto` (`Ctrl+T` cycles live).
 
 ## Search Syntax (`kiroku-search`)
@@ -135,8 +125,6 @@ git tag v0.2.1 && git push origin main v0.2.1
 ```
 
 ## Local Development & Audit
-
-Pair with `kiroku` (`./install.sh` or `.\install.ps1` in `sh1neiNouzen86/kiroku` so `kiroku-ship` populates `~/.local/share/kiroku/kiroku.db` and `kiroku pricing download` scaffolds `~/.config/kiroku/pricing.toml`):
 
 ```sh
 cargo test --workspace
