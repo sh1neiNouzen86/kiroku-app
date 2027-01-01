@@ -1,6 +1,7 @@
 mod blocks;
 mod client;
 mod searchbox;
+mod timeline;
 mod updater;
 
 use blocks::{parse_event, ParsedEvent, RenderBlock};
@@ -160,6 +161,8 @@ struct KirokuDesktop {
     loading_more_events: bool,
     events_scroll: f32,
     raw_mode: bool,
+    /// Shows the latest event at the top. `events` itself always stays ascending by `seq`.
+    transcript_newest_first: bool,
     expanded_events: HashSet<i64>,
     cached_cards: Vec<Option<PreparedCard>>,
     cached_card_width: f32,
@@ -172,11 +175,13 @@ struct KirokuDesktop {
     session_search_focused: bool,
     session_search_events: Vec<EventItem>,
     session_search_total: usize,
-    /// Index into `session_search_events` (never into `events`).
+    /// Display position among `session_search_events` (never `events`): 0 is the topmost match.
     session_search_idx: usize,
     session_search_only_matches: bool,
     /// Scroll to the active match once its card can be laid out.
     scroll_to_match: bool,
+    /// Marker rail of the transcript as last drawn.
+    timeline: timeline::Timeline,
     pending_fetches: usize,
 
     memories: Vec<MemoryItem>,
@@ -273,6 +278,7 @@ impl KirokuDesktop {
             loading_more_events: false,
             events_scroll: 0.0,
             raw_mode: false,
+            transcript_newest_first: false,
             expanded_events: HashSet::new(),
             cached_cards: Vec::new(),
             cached_card_width: 0.0,
@@ -286,6 +292,7 @@ impl KirokuDesktop {
             session_search_idx: 0,
             session_search_only_matches: true,
             scroll_to_match: false,
+            timeline: timeline::Timeline::default(),
             pending_fetches: if auto_fetch { 1 } else { 0 },
             memories: Vec::new(),
             selected_memory: 0,
@@ -446,6 +453,7 @@ impl KirokuDesktop {
                     events,
                     total_events,
                     append,
+                    newest_first,
                     has_more,
                     latency_us,
                 } => {
@@ -456,17 +464,33 @@ impl KirokuDesktop {
                         .is_some_and(|s| s.session_id == session_id)
                         || self.detail_session_id.is_empty()
                     {
+                        let wrong_end = newest_first != self.transcript_newest_first;
+                        if append && (wrong_end || !self.loading_more_events) {
+                            // Requested before the transcript was reloaded; it no longer adjoins it.
+                            continue;
+                        }
+                        if wrong_end && has_more {
+                            // A partial page from the other end must not pass as the newest/oldest.
+                            self.fetch_detail(session_id);
+                            continue;
+                        }
                         let switched = self.detail_session_id != session_id;
                         self.detail_session_id = session_id;
                         self.total_session_events = total_events;
                         self.has_more_events = has_more;
                         self.loading_more_events = false;
                         if append {
-                            let existing_last = self.events.last().map(|e| e.seq).unwrap_or(-1);
-                            for ev in events {
-                                if ev.seq > existing_last {
-                                    self.events.push(ev);
-                                }
+                            // Either way the new cards go below the ones already displayed.
+                            let mut page = events;
+                            if newest_first {
+                                let first = self.events.first().map_or(i64::MAX, |e| e.seq);
+                                page.retain(|e| e.seq < first);
+                                page.append(&mut self.events);
+                                self.events = page;
+                            } else {
+                                let last = self.events.last().map_or(-1, |e| e.seq);
+                                page.retain(|e| e.seq > last);
+                                self.events.append(&mut page);
                             }
                             self.cached_cards.resize_with(self.events.len(), || None);
                         } else {
@@ -600,11 +624,7 @@ impl KirokuDesktop {
             self.session_search_events.clear();
             self.session_search_total = 0;
             self.session_search_idx = 0;
-            self.pending_fetches += 1;
-            let _ = self.worker.tx.send(WorkerCmd::FetchDetail {
-                hub: self.active_hub_url.clone(),
-                session_id: sid.clone(),
-            });
+            self.fetch_detail(sid);
             // Seed in-session find with the transcript part of the global query so hits show at once.
             let seed = self.find_seed();
             if !seed.is_empty() {
@@ -620,6 +640,40 @@ impl KirokuDesktop {
                 self.trigger_session_search();
             }
         }
+    }
+
+    /// Loads the first page of a transcript from the end that is displayed at the top.
+    fn fetch_detail(&mut self, session_id: String) {
+        self.pending_fetches += 1;
+        let _ = self.worker.tx.send(WorkerCmd::FetchDetail {
+            hub: self.active_hub_url.clone(),
+            session_id,
+            newest_first: self.transcript_newest_first,
+        });
+    }
+
+    fn set_transcript_order(&mut self, newest_first: bool) {
+        if self.transcript_newest_first == newest_first {
+            return;
+        }
+        self.transcript_newest_first = newest_first;
+        self.events_scroll = 0.0;
+        self.session_search_idx = 0;
+        self.scroll_to_match = !self.session_search_events.is_empty();
+        self.cached_cards.clear();
+        self.cards_dirty = true;
+        if self.has_more_events {
+            // Only one end of the session is loaded, and it is the wrong one now.
+            self.events.clear();
+            self.has_more_events = false;
+            self.loading_more_events = false;
+            self.fetch_detail(self.detail_session_id.clone());
+        }
+        self.status_msg = format!(
+            "Transcript order -> {} first",
+            if newest_first { "Newest" } else { "Oldest" }
+        );
+        self.status_is_err = false;
     }
 
     fn find_seed(&self) -> String {
@@ -757,13 +811,26 @@ impl KirokuDesktop {
         self.scroll_to_match = true;
     }
 
+    /// Maps a display position to its index in a `len`-long ascending slice, or back: the mapping
+    /// is its own inverse. Everything that relates cards to events goes through here.
+    fn display_index(&self, i: usize, len: usize) -> usize {
+        if self.transcript_newest_first && i < len {
+            len - 1 - i
+        } else {
+            i
+        }
+    }
+
     /// Position of the active match among the displayed cards, if its event is loaded.
     fn active_match_card(&self) -> Option<usize> {
-        let seq = self.session_search_events.get(self.session_search_idx)?.seq;
+        let hits = &self.session_search_events;
+        let hit = self.display_index(self.session_search_idx, hits.len());
+        let seq = hits.get(hit)?.seq;
         if self.using_session_search_filter() {
             Some(self.session_search_idx)
         } else {
-            self.events.iter().position(|e| e.seq == seq)
+            let i = self.events.iter().position(|e| e.seq == seq)?;
+            Some(self.display_index(i, self.events.len()))
         }
     }
 
@@ -771,13 +838,20 @@ impl KirokuDesktop {
         if !self.has_more_events || self.loading_more_events {
             return;
         }
-        if let Some(last_seq) = self.events.last().map(|e| e.seq) {
+        let newest_first = self.transcript_newest_first;
+        let edge = if newest_first {
+            self.events.first()
+        } else {
+            self.events.last()
+        };
+        if let Some(cursor) = edge.map(|e| e.seq) {
             self.loading_more_events = true;
             self.pending_fetches += 1;
             let _ = self.worker.tx.send(WorkerCmd::FetchMoreEvents {
                 hub: self.active_hub_url.clone(),
                 session_id: self.detail_session_id.clone(),
-                after_seq: last_seq,
+                cursor,
+                newest_first,
             });
         }
     }
@@ -793,6 +867,11 @@ impl KirokuDesktop {
             self.request_more_events();
             return;
         };
+        self.scroll_to_card(idx, card_w, viewport_h);
+    }
+
+    /// Scrolls card `idx` to the top of the viewport, replacing any pending match jump.
+    fn scroll_to_card(&mut self, idx: usize, card_w: f32, viewport_h: f32) {
         self.scroll_to_match = false;
         self.prepare_card_slots(card_w);
         let mut y = 0.0f32;
@@ -829,11 +908,23 @@ impl KirokuDesktop {
     }
 
     fn active_display_event(&self, idx: usize) -> Option<&EventItem> {
-        if self.using_session_search_filter() {
-            self.session_search_events.get(idx)
+        let shown = if self.using_session_search_filter() {
+            &self.session_search_events
         } else {
-            self.events.get(idx)
-        }
+            &self.events
+        };
+        shown.get(self.display_index(idx, shown.len()))
+    }
+
+    /// Timeline markers of the displayed cards, top to bottom.
+    fn timeline_markers(&self) -> Vec<timeline::Marker> {
+        let matches: HashSet<i64> = if self.find_rules.is_empty() {
+            HashSet::new()
+        } else {
+            self.session_search_events.iter().map(|e| e.seq).collect()
+        };
+        let shown = (0..self.active_display_events_len()).filter_map(|i| self.active_display_event(i));
+        timeline::collect(shown, |seq| matches.contains(&seq))
     }
 
     fn select_memory(&mut self, idx: usize) {
@@ -1236,7 +1327,7 @@ impl KirokuDesktop {
         };
 
         // Top Header (auto-stacks cleanly on narrow half-screen panes so title & Handoff never clip!)
-        let compact_hdr = pane.w < 680.0;
+        let compact_hdr = pane.w < 820.0;
         let hdr_h = if compact_hdr { 92.0 } else { 68.0 };
         let (hdr, rest_after_hdr) = pane.split_top(hdr_h, 0.0);
         let find_err = self.find_rules.error.clone();
@@ -1291,11 +1382,18 @@ impl KirokuDesktop {
             true,
             c.text_primary,
         );
-        let ev_count_str = if self.total_session_events > 0 {
-            format!("{} / {} events loaded", self.events.len(), self.total_session_events)
-        } else {
-            format!("{} turns", sel_session.turn_count)
-        };
+        // The order switch sits on the subtitle row, which has room left at every pane width.
+        let (t2, order_r) = t2.split_right(112.0, 8.0);
+        let order_y = order_r.y + ((order_r.h - 20.0) * 0.5).max(-1.0);
+        let order_rects = Rect::new(order_r.x, order_y, order_r.w, 20.0).hsplit_equal(2, 2.0);
+        for (r, label, newest) in [
+            (order_rects[0], "Oldest", false),
+            (order_rects[1], "Newest", true),
+        ] {
+            if quiet_tab_chip(ui, r, label, self.transcript_newest_first == newest) {
+                self.set_transcript_order(newest);
+            }
+        }
         let (t2, tags_r) = if sel_session.tags.is_empty() {
             (t2, Rect::default())
         } else {
@@ -1305,6 +1403,16 @@ impl KirokuDesktop {
         if let Some(tag) = tag_badges(ui, tags_r, &sel_session.tags, 6, &rules, true).clicked {
             self.toggle_tag_filter(&tag);
         }
+        let ev_count_str = if self.total_session_events > 0 {
+            format!(
+                "{} / {}{}",
+                self.events.len(),
+                self.total_session_events,
+                if t2.w < 130.0 { "" } else { " events loaded" }
+            )
+        } else {
+            format!("{} turns", sel_session.turn_count)
+        };
         ui.canvas.draw_text(
             &ev_count_str,
             t2,
@@ -1452,15 +1560,13 @@ impl KirokuDesktop {
             self.search_focused = false;
         } else if ui.input.mouse_just_pressed
             && !fb_in.contains(ui.input.mouse_x, ui.input.mouse_y)
+            && self.timeline.hit(ui.input.mouse_x, ui.input.mouse_y).is_none()
         {
             self.session_search_focused = false;
         }
         if resp.cleared {
             self.trigger_session_search();
         }
-
-        let pad_x = 18.0;
-        let card_w = (body.w - pad_x * 2.0 - 10.0).max(160.0);
 
         if has_sq {
             let (cnt_r, nav_r) = sfind_ctrl.split_left(66.0, 8.0);
@@ -1522,6 +1628,11 @@ impl KirokuDesktop {
         let using_match_filter = self.using_session_search_filter();
         let rules = self.find_rules.clone();
         let hi_bg = c.accent.with_alpha(if ui.theme.is_dark { 0.34 } else { 0.24 });
+        let markers = self.timeline_markers();
+        let rail = timeline::rail_rect(body).filter(|_| !markers.is_empty());
+        let pad_x = 18.0;
+        let rail_w = if rail.is_some() { timeline::RAIL_W } else { 0.0 };
+        let card_w = (body.w - pad_x * 2.0 - 10.0 - rail_w).max(160.0);
         self.prepare_card_slots(card_w);
         self.apply_match_scroll(card_w, body.h);
         let active_card = self.active_match_card();
@@ -1569,12 +1680,15 @@ impl KirokuDesktop {
         }
 
         let mut toggled_expand_idx: Option<(usize, i64)> = None;
+        let mut visible_cards = 0..0;
         ui.canvas.push_clip(body);
         if display_len == 0 {
             let empty_msg = if let Some(err) = &find_err {
                 err.clone()
             } else if using_match_filter {
                 format!("No events in this session match \"{}\"", self.session_search_query.trim())
+            } else if self.total_session_events > 0 {
+                "Loading transcript…".into()
             } else {
                 "No transcript events recorded".into()
             };
@@ -1722,6 +1836,12 @@ impl KirokuDesktop {
                     .as_ref()
                     .map(|card| card.total_height)
                     .unwrap_or(EST_CARD_H);
+                if cy < body.bottom() && cy + step_h > body.y {
+                    if visible_cards.is_empty() {
+                        visible_cards.start = i;
+                    }
+                    visible_cards.end = i + 1;
+                }
                 cy += step_h + 10.0;
             }
 
@@ -1749,7 +1869,34 @@ impl KirokuDesktop {
                 );
             }
         }
+
+        // Conversation timeline rail, above the cards so its preview covers them
+        self.timeline = rail.map_or_else(Default::default, |rail| timeline::Timeline {
+            rail,
+            ticks: timeline::layout(&markers, rail, |card| {
+                visible_cards.contains(&card) || active_card == Some(card)
+            }),
+        });
+        let popover_open =
+            self.hub_dropdown_open || self.agent_dropdown_open || self.repo_dropdown_open;
+        let hovered = if ui.input.mouse_inside && !popover_open {
+            self.timeline.hit(ui.input.mouse_x, ui.input.mouse_y)
+        } else {
+            None
+        };
+        timeline::draw_ticks(ui, &self.timeline, hovered);
+        let hovered_tick = hovered.map(|i| self.timeline.ticks[i]);
+        if let Some(tick) = hovered_tick {
+            if let Some(ev) = self.active_display_event(tick.marker.card) {
+                timeline::draw_preview(ui, body, self.timeline.rail, tick.y, ev);
+            }
+        }
         ui.canvas.pop_clip();
+
+        if let Some(tick) = hovered_tick.filter(|_| ui.input.mouse_just_released) {
+            self.scroll_to_card(tick.marker.card, card_w, body.h);
+            *ui.needs_anim_frame = true;
+        }
 
         if let Some((idx, seq)) = toggled_expand_idx {
             if !self.expanded_events.remove(&seq) {
@@ -3593,6 +3740,7 @@ fn quiet_tab_chip(ui: &mut Ui<'_>, r: Rect, label: &str, active: bool) -> bool {
     } else {
         c.text_secondary
     };
+    let fg = searchbox::ensure_contrast(fg, &[bg], 4.5);
     ui.canvas.fill_rounded_rect(r, ui.theme.radius.sm, bg);
     ui.canvas
         .stroke_rounded_rect(r, ui.theme.radius.sm, 1.0, border);
@@ -4110,6 +4258,10 @@ impl KuroApp for KirokuDesktop {
                 };
                 self.status_is_err = false;
             }
+            0x44 if self.active_tab == 0 && self.detail_open => {
+                // D flips the transcript direction
+                self.set_transcript_order(!self.transcript_newest_first);
+            }
             0x52 => self.trigger_refresh(),
             0x41 if self.active_tab == 0 => self.set_agent_filter(""),
             0x43 if self.active_tab == 0 => self.set_agent_filter("codex"),
@@ -4209,6 +4361,7 @@ fn render_one_frame(
     w_dip: u32,
     h_dip: u32,
     scale: f32,
+    input: InputState,
 ) -> Vec<u8> {
     let px_w = (w_dip as f32 * scale).round() as u32;
     let px_h = (h_dip as f32 * scale).round() as u32;
@@ -4240,7 +4393,7 @@ fn render_one_frame(
         let mut ui = Ui {
             canvas,
             theme,
-            input: InputState::default(),
+            input,
             dt: 0.033,
             active_slider_id: &mut active_slider,
             anims,
@@ -4303,23 +4456,41 @@ fn run_offscreen_audit(out_dir: &str) -> Result<(), String> {
     let canvas = Canvas::new(1.25);
     let mut anims = HashMap::new();
 
-    let snap_sized = |app: &mut KirokuDesktop,
+    let snap_input = |app: &mut KirokuDesktop,
                       anims: &mut HashMap<u64, f32>,
                       name: &str,
                       w: u32,
                       h: u32,
-                      scale: f32|
+                      scale: f32,
+                      input: InputState|
      -> Result<(), String> {
         let px_w = (w as f32 * scale).round() as u32;
         let px_h = (h as f32 * scale).round() as u32;
         let mut rgb = Vec::new();
         for _ in 0..4 {
-            rgb = render_one_frame(app, &canvas, anims, w, h, scale);
+            rgb = render_one_frame(app, &canvas, anims, w, h, scale, input);
         }
         let p = Path::new(out_dir).join(name);
         write_rgb_png(&p, px_w, px_h, &rgb)?;
         println!("rendered {}", p.display());
         Ok(())
+    };
+    let snap_sized = |app: &mut KirokuDesktop,
+                      anims: &mut HashMap<u64, f32>,
+                      name: &str,
+                      w: u32,
+                      h: u32,
+                      scale: f32| {
+        snap_input(app, anims, name, w, h, scale, InputState::default())
+    };
+    let settle = |app: &mut KirokuDesktop| {
+        for _ in 0..400 {
+            app.drain_worker();
+            if app.pending_fetches == 0 {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
     };
 
     // 0a. Half-screen tiled Hyprland geometry (1005x1230 @ 1.25x -> 804x984 DIP) Main Sessions View
@@ -4441,6 +4612,47 @@ fn run_offscreen_audit(out_dir: &str) -> Result<(), String> {
     app.load_sync_for_offscreen("");
     snap_sized(&mut app, &mut anims, "14-invalid-regex.png", 804, 984, 1.25)?;
 
+    // 15. Newest-first transcript in a narrow Side pane, paged in through the real worker
+    app.theme_preset = ThemePreset::OmatsuriSumi;
+    app.search_query.clear();
+    app.search_cursor = 0;
+    app.search_focused = false;
+    app.load_sync_for_offscreen("");
+    app.detail_open = true;
+    app.detail_mode = DetailOpenMode::Side;
+    app.has_more_events = true;
+    app.set_transcript_order(true);
+    settle(&mut app);
+    snap_sized(&mut app, &mut anims, "15-transcript-newest.png", 1000, 900, 1.25)?;
+
+    // 16. Timeline rail with a hovered tick: the longest session with errors, find in `All` mode
+    app.set_transcript_order(false);
+    let longest = (0..app.sessions.len())
+        .max_by_key(|&i| (app.sessions[i].error_count > 0, app.sessions[i].turn_count));
+    if let Some(idx) = longest {
+        app.select_session(idx);
+        settle(&mut app);
+        for _ in 0..4 {
+            app.request_more_events();
+            settle(&mut app);
+        }
+        app.set_find_query("error".into());
+        app.session_search_only_matches = false;
+        app.trigger_session_search();
+        settle(&mut app);
+        snap_sized(&mut app, &mut anims, "16-timeline-rail.png", 1440, 900, 1.25)?;
+        let rail = app.timeline.rail;
+        if let Some(tick) = app.timeline.ticks.get(app.timeline.ticks.len() / 3) {
+            let input = InputState {
+                mouse_x: rail.x + rail.w * 0.5,
+                mouse_y: tick.y,
+                mouse_inside: true,
+                ..InputState::default()
+            };
+            snap_input(&mut app, &mut anims, "16-timeline-rail.png", 1440, 900, 1.25, input)?;
+        }
+    }
+
     Ok(())
 }
 
@@ -4493,7 +4705,7 @@ fn run_showcase_recorder(out_mp4: &str) -> Result<(), String> {
 
     let mut hold = |app: &mut KirokuDesktop, frames: usize| -> Result<(), String> {
         for _ in 0..frames {
-            let rgb = render_one_frame(app, &canvas, &mut anims, w, h, scale);
+            let rgb = render_one_frame(app, &canvas, &mut anims, w, h, scale, InputState::default());
             stdin.write_all(&rgb).map_err(|e| e.to_string())?;
         }
         Ok(())
@@ -4692,8 +4904,13 @@ mod tests {
 
     #[cfg(target_os = "linux")]
     fn draw(app: &mut KirokuDesktop) {
+        draw_with(app, InputState::default());
+    }
+
+    #[cfg(target_os = "linux")]
+    fn draw_with(app: &mut KirokuDesktop, input: InputState) {
         let canvas = Canvas::new(1.0);
-        render_one_frame(app, &canvas, &mut HashMap::new(), 804, 600, 1.0);
+        render_one_frame(app, &canvas, &mut HashMap::new(), 804, 600, 1.0, input);
     }
 
     #[test]
@@ -4813,12 +5030,13 @@ mod tests {
         assert!(app.scroll_to_match);
         assert!(cmds
             .try_iter()
-            .any(|c| matches!(c, WorkerCmd::FetchMoreEvents { after_seq: 0, .. })));
+            .any(|c| matches!(c, WorkerCmd::FetchMoreEvents { cursor: 0, .. })));
         ev.send(WorkerEvent::DetailLoaded {
             session_id: "s".into(),
             events: vec![event(1, "hit")],
             total_events: 2,
             append: true,
+            newest_first: false,
             has_more: false,
             latency_us: 0,
         })
@@ -4826,5 +5044,260 @@ mod tests {
         draw(&mut app);
         assert!(!app.scroll_to_match);
         assert_eq!(app.active_match_card(), Some(1));
+    }
+
+    const KEY_D: u32 = 0x44;
+
+    fn open_transcript(app: &mut KirokuDesktop, seqs: std::ops::Range<i64>, total: usize) {
+        app.sessions = vec![session("s", &[])];
+        app.detail_session_id = "s".into();
+        app.detail_open = true;
+        app.has_more_events = seqs.end - seqs.start < total as i64;
+        app.events = seqs.map(|i| event(i, &format!("event {i}"))).collect();
+        app.total_session_events = total;
+    }
+
+    fn page(seqs: std::ops::Range<i64>, append: bool, newest_first: bool) -> WorkerEvent {
+        WorkerEvent::DetailLoaded {
+            session_id: "s".into(),
+            has_more: if newest_first { seqs.start > 0 } else { seqs.end < 150 },
+            events: seqs.map(|i| event(i, &format!("event {i}"))).collect(),
+            total_events: 150,
+            append,
+            newest_first,
+            latency_us: 0,
+        }
+    }
+
+    fn shown_seqs(app: &KirokuDesktop) -> Vec<i64> {
+        (0..app.active_display_events_len())
+            .map(|i| app.active_display_event(i).unwrap().seq)
+            .collect()
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn transcript_order_flips_the_cards_in_blocks_and_jsonl() {
+        for raw in [false, true] {
+            let (mut app, cmds, _ev) = app();
+            open_transcript(&mut app, 0..4, 4);
+            app.events[3] = event(3, &"long line\n".repeat(60));
+            app.expanded_events.insert(3);
+            app.raw_mode = raw;
+            let cards = |app: &KirokuDesktop| -> Vec<(i64, bool)> {
+                let cards = app.cached_cards.iter().flatten();
+                cards.map(|c| (c.seq, c.is_expanded)).collect()
+            };
+            draw(&mut app);
+            let oldest = [(0, false), (1, false), (2, false), (3, true)];
+            assert_eq!(cards(&app), oldest, "raw={raw}");
+
+            app.events_scroll = 50.0;
+            app.on_key_down(KEY_D, false);
+            assert_eq!(app.events_scroll, 0.0);
+            assert_eq!(app.status_msg, "Transcript order -> Newest first");
+            // The expanded card fills the viewport, so lay the rest out explicitly.
+            draw(&mut app);
+            (0..4).for_each(|i| app.materialize_card(i, app.cached_card_width));
+            let mut newest = oldest;
+            newest.reverse();
+            assert_eq!(cards(&app), newest, "raw={raw}");
+
+            app.on_key_down(KEY_D, false);
+            assert_eq!(shown_seqs(&app), [0, 1, 2, 3]);
+            assert_eq!(app.status_msg, "Transcript order -> Oldest first");
+            // A fully loaded transcript is reordered in place.
+            assert_eq!(cmds.try_iter().count(), 0);
+        }
+    }
+
+    #[test]
+    fn the_order_key_is_typed_into_a_focused_search_box() {
+        let (mut app, _cmds, _ev) = app();
+        open_transcript(&mut app, 0..4, 4);
+        app.session_search_focused = true;
+        app.on_key_down(KEY_D, false);
+        assert!(!app.transcript_newest_first);
+        app.session_search_focused = false;
+        app.detail_open = false;
+        app.on_key_down(KEY_D, false);
+        assert!(!app.transcript_newest_first);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn match_navigation_runs_top_down_when_newest_first() {
+        for only_matches in [true, false] {
+            let (mut app, _cmds, ev) = app();
+            open_transcript(&mut app, 0..40, 40);
+            app.set_transcript_order(true);
+            app.session_search_focused = true;
+            type_text(&mut app, "hit");
+            app.session_search_only_matches = only_matches;
+            ev.send(WorkerEvent::SessionSearchLoaded {
+                session_id: "s".into(),
+                query: "hit".into(),
+                events: [5, 17, 30].map(|i| event(i, "hit")).to_vec(),
+                total_matches: 3,
+                latency_us: 0,
+            })
+            .unwrap();
+            draw(&mut app);
+
+            let active = |app: &KirokuDesktop| {
+                let card = app.active_match_card().unwrap();
+                let seq = app.active_display_event(card).unwrap().seq;
+                assert_eq!(app.cached_cards[card].as_ref().unwrap().seq, seq);
+                if !only_matches {
+                    let above: f32 = app.cached_cards[..card]
+                        .iter()
+                        .map(|c| c.as_ref().unwrap().total_height + 10.0)
+                        .sum();
+                    assert!((app.events_scroll - above).abs() < 1.0, "card {card}");
+                }
+                (app.session_search_idx, seq)
+            };
+            let mut seen = vec![active(&app)];
+            for key in [DOWN, DOWN, ENTER, UP] {
+                app.on_key_down(key, false);
+                draw(&mut app);
+                seen.push(active(&app));
+            }
+            let expected = [(0, 30), (1, 17), (2, 5), (0, 30), (2, 5)];
+            assert_eq!(seen, expected, "only_matches={only_matches}");
+        }
+    }
+
+    #[test]
+    fn newest_first_loads_the_true_latest_page_then_older_ones() {
+        let (mut app, cmds, ev) = app();
+        open_transcript(&mut app, 0..60, 150);
+        app.request_more_events();
+        app.set_transcript_order(true);
+        // Event 59 is not the newest, so nothing is shown until the real last page is here.
+        assert!(app.events.is_empty());
+        assert!(matches!(
+            cmds.try_iter().last(),
+            Some(WorkerCmd::FetchDetail { newest_first: true, .. })
+        ));
+        ev.send(page(60..120, true, false)).unwrap();
+        app.drain_worker();
+        assert!(app.events.is_empty(), "stale page from the other end");
+
+        ev.send(page(90..150, false, true)).unwrap();
+        app.drain_worker();
+        assert_eq!(shown_seqs(&app), (90..150).rev().collect::<Vec<_>>());
+
+        app.request_more_events();
+        assert!(matches!(
+            cmds.try_iter().last(),
+            Some(WorkerCmd::FetchMoreEvents { cursor: 90, newest_first: true, .. })
+        ));
+        ev.send(page(30..90, true, true)).unwrap();
+        app.drain_worker();
+        assert_eq!(shown_seqs(&app), (30..150).rev().collect::<Vec<_>>());
+
+        // A refresh answers with the oldest page: keep the view and ask for the right end.
+        ev.send(page(0..60, false, false)).unwrap();
+        app.drain_worker();
+        assert_eq!(shown_seqs(&app)[0], 149);
+        assert!(matches!(
+            cmds.try_iter().last(),
+            Some(WorkerCmd::FetchDetail { newest_first: true, .. })
+        ));
+    }
+
+    #[test]
+    fn timeline_markers_follow_the_displayed_order_and_filter() {
+        use timeline::MarkerKind::{Error, Match, User};
+        let (mut app, _cmds, _ev) = app();
+        open_transcript(&mut app, 10..15, 5);
+        app.events[1].event_type = "assistant".into();
+        app.events[2].event_type = "tool_error".into();
+        app.events[3].event_type = "error".into();
+        app.session_search_query = "hit".into();
+        app.sync_rules();
+        app.session_search_events = vec![event(13, "hit"), event(14, "hit")];
+        let markers = |app: &KirokuDesktop| -> Vec<_> {
+            let markers = app.timeline_markers().into_iter();
+            markers.map(|m| (m.card, m.seq, m.kind)).collect()
+        };
+
+        app.session_search_only_matches = false;
+        let oldest = [(0, 10, User), (2, 12, Error), (3, 13, Match), (4, 14, Match)];
+        assert_eq!(markers(&app), oldest);
+        app.set_transcript_order(true);
+        let newest = [(0, 14, Match), (1, 13, Match), (2, 12, Error), (4, 10, User)];
+        assert_eq!(markers(&app), newest);
+
+        app.session_search_only_matches = true;
+        assert_eq!(markers(&app), [(0, 14, Match), (1, 13, Match)]);
+        app.set_transcript_order(false);
+        assert_eq!(markers(&app), [(0, 13, Match), (1, 14, Match)]);
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn clicking_a_tick_jumps_to_its_card_and_nothing_else() {
+        let modes = [DetailOpenMode::Side, DetailOpenMode::Popup, DetailOpenMode::Focus];
+        for (mode, raw, newest) in modes
+            .into_iter()
+            .flat_map(|m| [false, true].map(|raw| (m, raw)))
+            .flat_map(|(m, raw)| [false, true].map(|newest| (m, raw, newest)))
+        {
+            let case = format!("{mode:?} raw={raw} newest={newest}");
+            let (mut app, _cmds, _ev) = app();
+            open_transcript(&mut app, 0..40, 40);
+            app.events.iter_mut().for_each(|e| {
+                e.content_text = Some("a long expandable line\n".repeat(20));
+            });
+            app.detail_mode = mode;
+            app.raw_mode = raw;
+            app.transcript_newest_first = newest;
+            app.session_search_focused = true;
+            draw(&mut app);
+
+            let tick = app.timeline.ticks[20];
+            let mut input = InputState {
+                mouse_x: app.timeline.rail.x + 2.0,
+                mouse_y: tick.y,
+                mouse_inside: true,
+                mouse_down: true,
+                mouse_just_pressed: true,
+                ..InputState::default()
+            };
+            draw_with(&mut app, input);
+            assert_eq!(app.events_scroll, 0.0, "{case}");
+            input.mouse_down = false;
+            input.mouse_just_pressed = false;
+            input.mouse_just_released = true;
+            draw_with(&mut app, input);
+            let target = app.events_scroll;
+            draw(&mut app);
+
+            let above: f32 = app.cached_cards[..tick.marker.card]
+                .iter()
+                .map(|c| c.as_ref().unwrap().total_height + 10.0)
+                .sum();
+            assert!((target - above).abs() < 1.0, "{case}");
+            assert_eq!(app.events_scroll, target, "{case}");
+            assert!(app.timeline.ticks[20].active, "{case}");
+            assert!(!app.timeline.ticks[0].active, "{case}");
+            assert!(app.expanded_events.is_empty(), "{case}");
+            assert!(app.session_search_focused && app.detail_open, "{case}");
+        }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn the_rail_takes_no_space_without_markers() {
+        let (mut app, _cmds, _ev) = app();
+        open_transcript(&mut app, 0..3, 3);
+        draw(&mut app);
+        let with_rail = app.cached_card_width;
+        app.events.iter_mut().for_each(|e| e.event_type = "assistant".into());
+        draw(&mut app);
+        assert!(app.timeline.ticks.is_empty());
+        assert_eq!(app.cached_card_width, with_rail + timeline::RAIL_W);
     }
 }

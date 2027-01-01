@@ -313,11 +313,14 @@ pub enum WorkerCmd {
     FetchDetail {
         hub: String,
         session_id: String,
+        newest_first: bool,
     },
+    /// Next page past `cursor`: newer events, or older ones when `newest_first`.
     FetchMoreEvents {
         hub: String,
         session_id: String,
-        after_seq: i64,
+        cursor: i64,
+        newest_first: bool,
     },
     SearchSessionEvents {
         hub: String,
@@ -448,9 +451,12 @@ pub enum WorkerEvent {
     },
     DetailLoaded {
         session_id: String,
+        /// Always ascending by `seq`, whichever end the page was read from.
         events: Vec<EventItem>,
         total_events: usize,
         append: bool,
+        /// The page was read from the end of the session, so `has_more` means older events.
+        newest_first: bool,
         has_more: bool,
         latency_us: u64,
     },
@@ -756,7 +762,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first_sid {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
                 direct_fetch_memories(local_conn.as_ref(), &query, ev_tx);
                 direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
@@ -836,7 +842,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
             } else {
                 let first = do_fetch_sessions(
@@ -854,9 +860,13 @@ fn dispatch_cmd(
                 }
             }
         }
-        WorkerCmd::FetchDetail { hub, session_id } => {
+        WorkerCmd::FetchDetail {
+            hub,
+            session_id,
+            newest_first,
+        } => {
             if hub == LOCAL_ABI_URI {
-                direct_fetch_detail(local_conn.as_ref(), &session_id, None, ev_tx);
+                direct_fetch_detail(local_conn.as_ref(), &session_id, None, newest_first, ev_tx);
             } else {
                 do_fetch_detail(client, token, &hub, &session_id, ev_tx);
             }
@@ -864,10 +874,17 @@ fn dispatch_cmd(
         WorkerCmd::FetchMoreEvents {
             hub,
             session_id,
-            after_seq,
+            cursor,
+            newest_first,
         } => {
             if hub == LOCAL_ABI_URI {
-                direct_fetch_detail(local_conn.as_ref(), &session_id, Some(after_seq), ev_tx);
+                direct_fetch_detail(
+                    local_conn.as_ref(),
+                    &session_id,
+                    Some(cursor),
+                    newest_first,
+                    ev_tx,
+                );
             }
         }
         WorkerCmd::SearchSessionEvents {
@@ -1167,7 +1184,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                         direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                     }
@@ -1248,7 +1265,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                         direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                     }
@@ -1480,7 +1497,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                     }
                     Err(e) => {
@@ -1526,7 +1543,7 @@ fn dispatch_cmd(
                                 ev_tx,
                             );
                             if let Some(sid) = first {
-                                direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                                direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                             }
                             direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                         }
@@ -1580,7 +1597,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
             }
         }
@@ -2192,10 +2209,13 @@ fn direct_fetch_sessions(
     }
 }
 
+/// One page of events in ascending `seq` order: the events after `cursor` (or the first ones), or
+/// with `newest_first` the events before `cursor` (or the last ones).
 fn query_local_detail_page(
     conn_opt: Option<&Connection>,
     session_id: &str,
-    after_seq: Option<i64>,
+    cursor: Option<i64>,
+    newest_first: bool,
     limit: usize,
 ) -> (Vec<EventItem>, usize, bool) {
     let owned;
@@ -2220,15 +2240,20 @@ fn query_local_detail_page(
 
     let mut events = Vec::new();
     let lim_plus = (limit.max(1) + 1) as i64;
-    if let Some(cursor) = after_seq {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT seq, event_type, tool_name, file_path, content_text, created_at
-             FROM events
-             WHERE session_id = ?1 AND seq > ?2
-             ORDER BY seq ASC
-             LIMIT ?3",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![session_id, cursor, lim_plus], |r| {
+    let (cmp, dir, start) = if newest_first {
+        ("<", "DESC", i64::MAX)
+    } else {
+        (">", "ASC", i64::MIN)
+    };
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
+         FROM events
+         WHERE session_id = ?1 AND seq {cmp} ?2
+         ORDER BY seq {dir}
+         LIMIT ?3"
+    )) {
+        if let Ok(rows) =
+            stmt.query_map(params![session_id, cursor.unwrap_or(start), lim_plus], |r| {
                 Ok(EventItem {
                     seq: r.get(0)?,
                     event_type: r.get(1)?,
@@ -2237,27 +2262,8 @@ fn query_local_detail_page(
                     content_text: r.get(4)?,
                     created_at: r.get(5)?,
                 })
-            }) {
-                events = rows.filter_map(Result::ok).collect();
-            }
-        }
-    } else if let Ok(mut stmt) = conn.prepare(
-        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
-         FROM events
-         WHERE session_id = ?1
-         ORDER BY seq ASC
-         LIMIT ?2",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![session_id, lim_plus], |r| {
-            Ok(EventItem {
-                seq: r.get(0)?,
-                event_type: r.get(1)?,
-                tool_name: r.get(2)?,
-                file_path: r.get(3)?,
-                content_text: r.get(4)?,
-                created_at: r.get(5)?,
             })
-        }) {
+        {
             events = rows.filter_map(Result::ok).collect();
         }
     }
@@ -2266,27 +2272,32 @@ fn query_local_detail_page(
     if has_more {
         events.truncate(limit);
     }
+    if newest_first {
+        events.reverse();
+    }
     (events, total, has_more)
 }
 
 fn query_local_detail_inner(conn_opt: Option<&Connection>, session_id: &str) -> Vec<EventItem> {
-    query_local_detail_page(conn_opt, session_id, None, EVENTS_PAGE_SIZE).0
+    query_local_detail_page(conn_opt, session_id, None, false, EVENTS_PAGE_SIZE).0
 }
 
 fn direct_fetch_detail(
     conn_opt: Option<&Connection>,
     session_id: &str,
-    after_seq: Option<i64>,
+    cursor: Option<i64>,
+    newest_first: bool,
     tx: &Sender<WorkerEvent>,
 ) {
     let start = Instant::now();
     let (events, total_events, has_more) =
-        query_local_detail_page(conn_opt, session_id, after_seq, EVENTS_PAGE_SIZE);
+        query_local_detail_page(conn_opt, session_id, cursor, newest_first, EVENTS_PAGE_SIZE);
     let _ = tx.send(WorkerEvent::DetailLoaded {
         session_id: session_id.to_string(),
         events,
         total_events,
-        append: after_seq.is_some(),
+        append: cursor.is_some(),
+        newest_first,
         has_more,
         latency_us: start.elapsed().as_micros() as u64,
     });
@@ -2924,6 +2935,7 @@ fn do_fetch_detail(
                 events: parsed.events,
                 total_events: total,
                 append: false,
+                newest_first: false,
                 has_more: false,
                 latency_us: start.elapsed().as_micros() as u64,
             });
@@ -3365,5 +3377,35 @@ mod tests {
         let facets = query_local_facets_inner(Some(&conn));
         assert_eq!(facets.tags, [("ui".to_string(), 2), ("Foo Bar".to_string(), 1)]);
         assert_eq!(facets.memory_tags, [("ui".to_string(), 1)]);
+    }
+
+    #[test]
+    fn detail_pages_read_from_either_end_without_gaps() {
+        let conn = search_db();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 149)
+             INSERT INTO events (session_id, seq, event_type, content_text)
+                 SELECT 'long', i, 'user', 'event ' || i FROM n;",
+        )
+        .unwrap();
+        for (newest_first, expected) in [
+            (false, [(0, 59, true), (60, 119, true), (120, 149, false)]),
+            (true, [(90, 149, true), (30, 89, true), (0, 29, false)]),
+        ] {
+            let mut cursor = None;
+            for (first, last, more) in expected {
+                let (events, total, has_more) = query_local_detail_page(
+                    Some(&conn),
+                    "long",
+                    cursor,
+                    newest_first,
+                    EVENTS_PAGE_SIZE,
+                );
+                let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, (first..=last).collect::<Vec<_>>());
+                assert_eq!((total, has_more), (150, more));
+                cursor = Some(if newest_first { first } else { last });
+            }
+        }
     }
 }

@@ -73,6 +73,7 @@ Shared consistently across Sessions, Memories, In-Session Find, and transcript h
   - `Esc`: Close dropdowns/unfocus/clear in-session query/close transcript
   - `Ctrl+T`: Cycle themes live
   - `V`: Toggle formatted blocks vs raw JSONL
+  - `D`: Toggle transcript order (`Oldest` / `Newest` first) while a transcript is open
   - Note: `Home` and `End` are not yet mapped in `kuro-ui v0.2.0`'s Linux key handler (`app_linux.rs`).
 
 ## Auto-Updates (`kuro-update`)
