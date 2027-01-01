@@ -74,12 +74,19 @@ jobs:
       - name: Checkout
         uses: actions/checkout@v4
 
-      - name: Install Linux desktop build deps
+      - name: Install Linux desktop build & packaging deps
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends \
             pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
-            libfreetype-dev libasound2-dev gnupg
+            libfreetype-dev libasound2-dev gnupg file curl ca-certificates
+          NFPM_VER="2.41.3"
+          curl -fsSL "https://github.com/goreleaser/nfpm/releases/download/v${NFPM_VER}/nfpm_${NFPM_VER}_amd64.deb" -o /tmp/nfpm.deb
+          sudo dpkg -i /tmp/nfpm.deb
+          rm -f /tmp/nfpm.deb
+          curl -fsSL "https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage" -o /tmp/appimagetool
+          chmod +x /tmp/appimagetool
+          sudo mv /tmp/appimagetool /usr/local/bin/appimagetool
 
       - name: Setup Rust stable
         uses: dtolnay/rust-toolchain@stable
@@ -90,9 +97,9 @@ jobs:
       - name: Build release binary
         run: cargo build --release -p kiroku-app --locked
 
-      - name: Package Linux tarball (unsigned)
+      - name: Package all Linux formats (unsigned)
         if: github.ref_type != 'tag'
-        run: ./scripts/package-linux.sh --arch x86_64
+        run: ./scripts/package-linux.sh --arch x86_64 --require-all
 
       - name: Import GPG signing key
         if: github.ref_type == 'tag'
@@ -105,12 +112,12 @@ jobs:
           fi
           printf '%s' "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --import
 
-      - name: Package and GPG-sign Linux tarball
+      - name: Package and GPG-sign all Linux formats
         if: github.ref_type == 'tag'
         env:
           LINUX_GPG_KEY_ID: ${{ secrets.LINUX_GPG_KEY_ID }}
           LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
-        run: ./scripts/package-linux.sh --arch x86_64 --sign-gpg
+        run: ./scripts/package-linux.sh --arch x86_64 --require-all --sign-gpg
 
       - name: Upload Linux artifacts
         uses: actions/upload-artifact@v4
@@ -151,14 +158,21 @@ jobs:
         with:
           path: artifacts
 
-      - name: Assemble unified release directory + signed kuro-update manifest
+      - name: Assemble unified release directory + signed checksums & kuro-update manifest
         env:
           KURO_UPDATE_KEY: ${{ secrets.KURO_UPDATE_KEY }}
           KURO_UPDATE_KEY_PASSWORD: ${{ secrets.KURO_UPDATE_KEY_PASSWORD }}
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+          LINUX_GPG_KEY_ID: ${{ secrets.LINUX_GPG_KEY_ID }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
         run: |
           set -euo pipefail
           if [ -z "$KURO_UPDATE_KEY" ]; then
             echo "KURO_UPDATE_KEY is missing; refusing release without signed update.json" >&2
+            exit 1
+          fi
+          if [ -z "$LINUX_GPG_PRIVATE_KEY" ]; then
+            echo "LINUX_GPG_PRIVATE_KEY is missing; refusing release without GPG-signed SHA256SUMS" >&2
             exit 1
           fi
           mkdir -p release
@@ -179,6 +193,23 @@ jobs:
             exit 1
           fi
           kuro-release verify "$PUBKEY" release/update.json release/update.json.minisig
+
+          # Rebuild unified SHA256SUMS over every non-signature artifact and GPG-sign it
+          (
+            cd release
+            rm -f SHA256SUMS SHA256SUMS.asc SHA256SUMS.minisig
+            sha256sum $(ls -1 | grep -vE '\.(asc|minisig)$' | sort) > SHA256SUMS
+          )
+          printf '%s' "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --import
+          GPG_ARGS=(--batch --yes --armor --detach-sign)
+          if [ -n "${LINUX_GPG_KEY_ID:-}" ]; then
+            GPG_ARGS+=(--local-user "$LINUX_GPG_KEY_ID")
+          fi
+          if [ -n "${LINUX_GPG_PASSPHRASE:-}" ]; then
+            GPG_ARGS+=(--pinentry-mode loopback --passphrase "$LINUX_GPG_PASSPHRASE")
+          fi
+          gpg "${GPG_ARGS[@]}" release/SHA256SUMS
+          gpg "${GPG_ARGS[@]}" release/update.json
 
       - name: Publish GitHub Release
         env:

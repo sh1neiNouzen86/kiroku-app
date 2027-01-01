@@ -89,10 +89,10 @@ Configured in `crates/kiroku-app/src/updater.rs` against `sh1neiNouzen86/kiroku-
 
 Tagging `v*.*.*` triggers `.github/workflows/release.yml`, which refuses unsigned releases when required secrets are missing:
 
-| Platform | Outputs | Signing | Status |
+| Platform | Outputs | Signing & Checksums | Status |
 | --- | --- | --- | --- |
-| Windows x64 | `kiroku-app-<ver>-x64.msi` (WiX v5, `%LOCALAPPDATA%\Kiroku`), `kiroku-app-<ver>-x64-portable.zip`, `kiroku-app.exe` | Authenticode SHA-256 + RFC 3161 timestamp (`signtool.exe`) + `kuro-update` minisign manifest | Ready (requires `SIGNING_CERT_BASE64`, `SIGNING_CERT_PASSWORD`, `KURO_UPDATE_KEY`, `KURO_UPDATE_KEY_PASSWORD`) |
-| Linux x86_64 | `kiroku-app-<ver>-linux-x86_64.tar.gz` (binary + `.desktop` + `.svg` + `LICENSE`) | GPG detached `.asc` + `kuro-update` minisign manifest | Ready (requires `LINUX_GPG_PRIVATE_KEY`, optional `LINUX_GPG_KEY_ID`/`LINUX_GPG_PASSPHRASE`, `KURO_UPDATE_KEY`) |
+| Windows x64 | `kiroku-app-<ver>-x64.msi` (WiX v5, `%LOCALAPPDATA%\Kiroku`), `kiroku-app-<ver>-x64-portable.zip`, `kiroku-app.exe` | Authenticode SHA-256 + RFC 3161 timestamp (`signtool.exe`), `SHA256SUMS`, GPG `.asc`, `kuro-update` minisign manifest | Ready (requires `SIGNING_CERT_BASE64`, `SIGNING_CERT_PASSWORD`, `KURO_UPDATE_KEY`, `KURO_UPDATE_KEY_PASSWORD`) |
+| Linux x86_64 | Raw binary, `.tar.gz`, `.deb` (Debian/Ubuntu/Mint), `.rpm` (Fedora/RHEL/openSUSE), `.pkg.tar.zst` (Arch/Omarchy/Manjaro), `.apk` (Alpine), `.AppImage` (universal) + `packaging/arch/PKGBUILD` | GPG detached `.asc` on every artifact + `SHA256SUMS` + `kuro-update` minisign manifest | Ready (requires `LINUX_GPG_PRIVATE_KEY`, optional `LINUX_GPG_KEY_ID`/`LINUX_GPG_PASSPHRASE`, `KURO_UPDATE_KEY`) |
 | macOS | `kiroku-search` tested in CI; `scripts/sign-macos.sh` ready for `codesign` + `notarytool` + `stapler` | Developer ID + notarization | **GUI blocked on `kuro-ui`**: `kuro-ui v0.2.0` only implements Windows and Linux backends |
 
 Optional `packaging/codesign.cer` pins the expected Authenticode signer thumbprint in `scripts/verify-signatures.ps1`.
