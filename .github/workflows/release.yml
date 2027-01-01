@@ -1,0 +1,196 @@
+name: Build, Sign & Release Kiroku
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*.*.*']
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  build-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Install WiX v5 CLI
+        run: dotnet tool install --global wix --version 5.0.2
+
+      - name: Verify tag matches Cargo version
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: |
+          $meta = cargo metadata --no-deps --format-version 1 | ConvertFrom-Json
+          $v = ($meta.packages | Where-Object { $_.name -eq 'kiroku-app' } | Select-Object -First 1).version
+          if ($env:GITHUB_REF_NAME -ne "v$v") {
+            throw "Tag $env:GITHUB_REF_NAME does not match kiroku-app version $v"
+          }
+
+      - name: Test and build MSI + portable ZIP (unsigned)
+        if: github.ref_type != 'tag'
+        shell: pwsh
+        run: .\scripts\build-windows.ps1 -All
+
+      - name: Test, build, Authenticode sign and verify (tag release)
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        env:
+          SIGNING_CERT_BASE64: ${{ secrets.SIGNING_CERT_BASE64 }}
+          KIROKU_CERT_PASSWORD: ${{ secrets.SIGNING_CERT_PASSWORD }}
+        run: |
+          if (-not $env:SIGNING_CERT_BASE64) {
+            throw 'SIGNING_CERT_BASE64 is missing; refusing an unsigned Windows release'
+          }
+          $env:KIROKU_CERT_PFX = Join-Path $env:RUNNER_TEMP 'codesign.pfx'
+          [IO.File]::WriteAllBytes($env:KIROKU_CERT_PFX, [Convert]::FromBase64String($env:SIGNING_CERT_BASE64))
+          try {
+            .\scripts\build-windows.ps1 -All -Sign
+            .\scripts\verify-signatures.ps1
+          } finally {
+            Remove-Item $env:KIROKU_CERT_PFX -Force -ErrorAction SilentlyContinue
+          }
+
+      - name: Collect release outputs
+        if: github.ref_type == 'tag'
+        shell: pwsh
+        run: .\scripts\release-assets.ps1
+
+      - name: Upload Windows artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiroku-windows-x64
+          path: ${{ github.ref_type == 'tag' && 'release/' || 'dist/' }}
+
+  build-linux:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Install Linux desktop build deps
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            pkg-config libxkbcommon-dev libwayland-dev libfontconfig1-dev \
+            libfreetype-dev libasound2-dev gnupg
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Run workspace tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary
+        run: cargo build --release -p kiroku-app --locked
+
+      - name: Package Linux tarball (unsigned)
+        if: github.ref_type != 'tag'
+        run: ./scripts/package-linux.sh --arch x86_64
+
+      - name: Import GPG signing key
+        if: github.ref_type == 'tag'
+        env:
+          LINUX_GPG_PRIVATE_KEY: ${{ secrets.LINUX_GPG_PRIVATE_KEY }}
+        run: |
+          if [ -z "$LINUX_GPG_PRIVATE_KEY" ]; then
+            echo "LINUX_GPG_PRIVATE_KEY is missing; refusing an unsigned Linux release" >&2
+            exit 1
+          fi
+          printf '%s' "$LINUX_GPG_PRIVATE_KEY" | gpg --batch --import
+
+      - name: Package and GPG-sign Linux tarball
+        if: github.ref_type == 'tag'
+        env:
+          LINUX_GPG_KEY_ID: ${{ secrets.LINUX_GPG_KEY_ID }}
+          LINUX_GPG_PASSPHRASE: ${{ secrets.LINUX_GPG_PASSPHRASE }}
+        run: ./scripts/package-linux.sh --arch x86_64 --sign-gpg
+
+      - name: Upload Linux artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: kiroku-linux-x86_64
+          path: dist/
+
+  check-macos:
+    # kuro-ui v0.2.0 only implements Windows and Linux backends (no macOS backend yet).
+    # Verify the shared zero-UI kiroku-search crate compiles and passes tests on macOS.
+    # Once kuro-ui adds a macOS backend, extend this job to bundle and invoke scripts/sign-macos.sh.
+    runs-on: macos-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Test kiroku-search on macOS
+        run: cargo test -p kiroku-search --locked
+
+  publish-release:
+    if: github.ref_type == 'tag'
+    needs: [build-windows, build-linux, check-macos]
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Setup Rust stable
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Download build artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+
+      - name: Assemble unified release directory + signed kuro-update manifest
+        env:
+          KURO_UPDATE_KEY: ${{ secrets.KURO_UPDATE_KEY }}
+          KURO_UPDATE_KEY_PASSWORD: ${{ secrets.KURO_UPDATE_KEY_PASSWORD }}
+        run: |
+          set -euo pipefail
+          if [ -z "$KURO_UPDATE_KEY" ]; then
+            echo "KURO_UPDATE_KEY is missing; refusing release without signed update.json" >&2
+            exit 1
+          fi
+          mkdir -p release
+          cp artifacts/kiroku-windows-x64/* release/
+          cp artifacts/kiroku-linux-x86_64/* release/
+          rm -f release/SHA256SUMS-linux-*
+
+          VERSION="${GITHUB_REF_NAME#v}"
+          cargo install --git https://github.com/sh1neiNouzen86/kuro-update --tag v0.1.0 --features release-tool --locked
+          kuro-release manifest kiroku-app "$VERSION" release \
+            "windows-x86_64-msi=kiroku-app-${VERSION}-x64.msi" \
+            "windows-x86_64-portable=kiroku-app-${VERSION}-x64-portable.zip" \
+            "linux-x86_64-portable=kiroku-app-${VERSION}-linux-x86_64.tar.gz"
+
+          PUBKEY="$(grep -v '^[[:space:]]*#' packaging/update.pub | grep -v '^[[:space:]]*$' | head -n1 | xargs)"
+          if [ -z "$PUBKEY" ]; then
+            echo "packaging/update.pub has no public key; refusing release" >&2
+            exit 1
+          fi
+          kuro-release verify "$PUBKEY" release/update.json release/update.json.minisig
+
+      - name: Publish GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          EXTRA=()
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then
+            EXTRA+=(--prerelease)
+          fi
+          gh release create "$GITHUB_REF_NAME" release/* \
+            --verify-tag \
+            --generate-notes \
+            --title "Kiroku $GITHUB_REF_NAME" \
+            "${EXTRA[@]}"

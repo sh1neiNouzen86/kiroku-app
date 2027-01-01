@@ -1,7 +1,9 @@
+use kiroku_search::{self as search, Doc, Domain, Field, ParsedQuery};
 use reqwest::blocking::Client;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::{HashSet, VecDeque};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -60,6 +62,8 @@ pub struct SessionItem {
     pub pinned: bool,
     #[serde(default)]
     pub collection: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tags")]
+    pub tags: Vec<String>,
     #[serde(default)]
     pub match_snippet: Option<String>,
     #[serde(default)]
@@ -72,9 +76,65 @@ pub struct ScopeFacets {
     pub agents: Vec<(String, usize)>,
     pub repos: Vec<(String, usize)>,
     pub collections: Vec<(String, usize)>,
+    /// Session tags, most used first.
+    pub tags: Vec<(String, usize)>,
+    /// Memory tags, most used first.
+    pub memory_tags: Vec<(String, usize)>,
+}
+
+impl ScopeFacets {
+    /// Tags to suggest: the searched table's own tags with counts, then tags only the other has.
+    pub fn known_tags(&self, domain: Domain) -> Vec<(String, usize)> {
+        let (own, other) = match domain {
+            Domain::Memories => (&self.memory_tags, &self.tags),
+            _ => (&self.tags, &self.memory_tags),
+        };
+        let extra = other
+            .iter()
+            .filter(|(t, _)| !own.iter().any(|(o, _)| o == t))
+            .map(|(t, _)| (t.clone(), 0));
+        own.iter().cloned().chain(extra).collect()
+    }
+}
+
+/// Accepts a JSON array of tags or a raw `tags_json` string; anything else yields no tags.
+fn deserialize_tags<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Vec<String>, D::Error> {
+    Ok(match Value::deserialize(d)? {
+        Value::String(raw) => search::parse_tags_json(&raw),
+        other => search::tags_from_value(&other),
+    })
 }
 
 impl SessionItem {
+    /// Searchable metadata of this session (transcript events are evaluated separately).
+    pub fn search_doc(&self) -> Doc<'_> {
+        let title = self.title.as_deref().unwrap_or("");
+        let repo = self.repo_name.as_deref().unwrap_or("");
+        let model = self.model_primary.as_deref().unwrap_or("");
+        let mut text = vec![title, repo, model, self.session_id.as_str()];
+        let mut fields = vec![
+            (Field::Agent, self.agent_kind.as_str()),
+            (Field::Agent, self.short_agent_lower()),
+            (Field::Repo, if repo.is_empty() { "local" } else { repo }),
+            (Field::Model, model),
+            (Field::Collection, self.collection.as_deref().unwrap_or("")),
+            (Field::Branch, self.git_branch.as_deref().unwrap_or("")),
+            (Field::Title, title),
+            (Field::Status, self.status.as_str()),
+            (Field::Id, self.session_id.as_str()),
+        ];
+        for t in &self.tags {
+            text.push(t);
+            fields.push((Field::Tag, t));
+        }
+        Doc {
+            text,
+            fields,
+            pinned: Some(self.pinned),
+            has_error: Some(self.error_count > 0 || self.status == "error"),
+        }
+    }
+
     pub fn clean_title(&self) -> String {
         let raw = self.title.as_deref().unwrap_or(&self.session_id);
         let cleaned = sanitize_single_line(raw, 120);
@@ -122,6 +182,24 @@ pub struct EventItem {
     pub created_at: i64,
 }
 
+impl EventItem {
+    pub fn search_doc(&self) -> Doc<'_> {
+        let content = self.content_text.as_deref().unwrap_or("");
+        let tool = self.tool_name.as_deref().unwrap_or("");
+        let file = self.file_path.as_deref().unwrap_or("");
+        Doc {
+            text: vec![content, tool, file],
+            fields: vec![
+                (Field::Content, content),
+                (Field::Tool, tool),
+                (Field::File, file),
+                (Field::Role, self.event_type.as_str()),
+            ],
+            ..Default::default()
+        }
+    }
+}
+
 #[derive(Debug, Clone, Deserialize)]
 pub struct MemoryItem {
     pub memory_id: String,
@@ -136,6 +214,39 @@ pub struct MemoryItem {
     pub pinned: bool,
     #[serde(default)]
     pub updated_at: i64,
+    #[serde(default)]
+    pub kind: String,
+    #[serde(default)]
+    pub source_agent: String,
+    #[serde(default)]
+    pub collection: Option<String>,
+    #[serde(default, deserialize_with = "deserialize_tags")]
+    pub tags: Vec<String>,
+}
+
+impl MemoryItem {
+    pub fn search_doc(&self) -> Doc<'_> {
+        let repo = self.repo_name.as_deref().unwrap_or("");
+        let mut text = vec![self.title.as_str(), self.content.as_str(), repo];
+        let mut fields = vec![
+            (Field::Title, self.title.as_str()),
+            (Field::Repo, repo),
+            (Field::Collection, self.collection.as_deref().unwrap_or("")),
+            (Field::Kind, self.kind.as_str()),
+            (Field::Scope, self.scope.as_str()),
+            (Field::Agent, self.source_agent.as_str()),
+        ];
+        for t in &self.tags {
+            text.push(t);
+            fields.push((Field::Tag, t));
+        }
+        Doc {
+            text,
+            fields,
+            pinned: Some(self.pinned),
+            has_error: None,
+        }
+    }
 }
 
 #[derive(Debug, Clone, Deserialize, Default)]
@@ -313,6 +424,8 @@ pub enum WorkerCmd {
 
 #[derive(Debug)]
 pub enum WorkerEvent {
+    /// A queued fetch was dropped in favour of a newer one.
+    Superseded,
     PeersLoaded {
         cluster_name: String,
         peers: Vec<PeerItem>,
@@ -549,6 +662,16 @@ pub fn load_local_snapshot_sync(
     )
 }
 
+fn is_coalescable(cmd: &WorkerCmd) -> bool {
+    matches!(
+        cmd,
+        WorkerCmd::FetchSessions { .. }
+            | WorkerCmd::FetchMemories { .. }
+            | WorkerCmd::FetchDetail { .. }
+            | WorkerCmd::SearchSessionEvents { .. }
+    )
+}
+
 impl HubWorker {
     pub fn spawn() -> Self {
         let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerCmd>();
@@ -566,30 +689,28 @@ impl HubWorker {
             // Persistent SQLite WAL connection inside the worker thread for ~150us reads!
             let mut local_conn = open_local_db().ok();
 
-            while let Ok(mut cmd) = cmd_rx.recv() {
-                // Coalesce rapid search keystrokes: keep only the newest FetchSessions / FetchMemories if queued
-                while let Ok(next) = cmd_rx.try_recv() {
-                    match (&cmd, &next) {
-                        (WorkerCmd::FetchSessions { .. }, WorkerCmd::FetchSessions { .. })
-                        | (WorkerCmd::FetchMemories { .. }, WorkerCmd::FetchMemories { .. })
-                        | (WorkerCmd::FetchDetail { .. }, WorkerCmd::FetchDetail { .. })
-                        | (
-                            WorkerCmd::SearchSessionEvents { .. },
-                            WorkerCmd::SearchSessionEvents { .. },
-                        ) => {
-                            cmd = next;
-                        }
-                        _ => {
-                            dispatch_cmd(
-                                cmd,
-                                &client,
-                                &mut local_conn,
-                                token.as_deref(),
-                                &ev_tx,
-                            );
-                            cmd = next;
-                        }
+            let mut queue = VecDeque::new();
+            loop {
+                if queue.is_empty() {
+                    match cmd_rx.recv() {
+                        Ok(cmd) => queue.push_back(cmd),
+                        Err(_) => break,
                     }
+                }
+                queue.extend(cmd_rx.try_iter());
+                let Some(cmd) = queue.pop_front() else {
+                    continue;
+                };
+                // Rapid keystrokes: a read is dropped when a newer one of the same kind is queued.
+                if is_coalescable(&cmd)
+                    && queue
+                        .iter()
+                        .any(|q| std::mem::discriminant(q) == std::mem::discriminant(&cmd))
+                {
+                    if !matches!(cmd, WorkerCmd::FetchMemories { .. }) {
+                        let _ = ev_tx.send(WorkerEvent::Superseded);
+                    }
+                    continue;
                 }
                 dispatch_cmd(cmd, &client, &mut local_conn, token.as_deref(), &ev_tx);
             }
@@ -1611,29 +1732,6 @@ fn emit_local_facets_and_counts(conn_opt: Option<&Connection>, tx: &Sender<Worke
     });
 }
 
-fn fts5_escape(q: &str) -> Option<String> {
-    let tokens: Vec<String> = q
-        .split_whitespace()
-        .map(|w| w.replace('"', "").replace('*', ""))
-        .filter(|w| !w.is_empty() && w.chars().any(|c| c.is_alphanumeric()))
-        .map(|w| format!("\"{w}\"*"))
-        .collect();
-    if tokens.is_empty() {
-        None
-    } else {
-        Some(tokens.join(" AND "))
-    }
-}
-
-pub fn query_terms(query: &str) -> Vec<String> {
-    query
-        .split_whitespace()
-        .map(|s| s.trim_matches('"'))
-        .filter(|s| !s.is_empty())
-        .map(ToString::to_string)
-        .collect()
-}
-
 fn clean_snippet_text(raw: &str, max_chars: usize) -> String {
     let stripped = raw
         .replace("<USER_REQUEST>", "")
@@ -1646,6 +1744,19 @@ fn clean_snippet_text(raw: &str, max_chars: usize) -> String {
         .replace('\n', " ");
     let collapsed = stripped.split_whitespace().collect::<Vec<_>>().join(" ");
     truncate_chars(&collapsed, max_chars)
+}
+
+fn query_tag_counts(conn: &Connection, sql: &str) -> Vec<(String, usize)> {
+    let mut tags: Vec<String> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(sql) {
+        if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(0)) {
+            tags = rows
+                .flatten()
+                .flat_map(|raw| search::parse_tags_json(&raw))
+                .collect();
+        }
+    }
+    search::count_tags(tags.iter())
 }
 
 fn query_local_facets_inner(conn_opt: Option<&Connection>) -> ScopeFacets {
@@ -1689,6 +1800,12 @@ fn query_local_facets_inner(conn_opt: Option<&Connection>) -> ScopeFacets {
             facets.collections = rows.filter_map(Result::ok).collect();
         }
     }
+    facets.tags = query_tag_counts(
+        conn,
+        "SELECT tags_json FROM sessions WHERE archived = 0 AND tags_json != '[]'",
+    );
+    facets.memory_tags =
+        query_tag_counts(conn, "SELECT tags_json FROM memories WHERE tags_json != '[]'");
     facets
 }
 
@@ -1851,12 +1968,10 @@ fn query_local_sessions_inner(
         }
     };
 
-    let q = query.trim();
-    let fts_q = if !q.is_empty() {
-        fts5_escape(q)
-    } else {
-        None
-    };
+    let parsed = ParsedQuery::parse(query, Domain::Sessions);
+    if parsed.error.is_some() {
+        return Ok((Vec::new(), 0));
+    }
 
     let mut where_sql = String::from("WHERE s.archived = 0");
     let mut bind_vals: Vec<String> = Vec::new();
@@ -1875,55 +1990,22 @@ fn query_local_sessions_inner(
         bind_vals.push(collection.to_string());
         where_sql.push_str(&format!(" AND COALESCE(s.collection, '') = ?{}", bind_vals.len()));
     }
-    if !q.is_empty() {
-        let like = format!("%{q}%");
-        bind_vals.push(like);
-        let like_idx = bind_vals.len();
-        if let Some(ref fq) = fts_q {
-            bind_vals.push(fq.clone());
-            let fts_idx = bind_vals.len();
-            where_sql.push_str(&format!(
-                " AND (COALESCE(s.title,'') LIKE ?{like_idx}
-                       OR COALESCE(r.display_name,'') LIKE ?{like_idx}
-                       OR COALESCE(s.model_primary,'') LIKE ?{like_idx}
-                       OR s.session_id LIKE ?{like_idx}
-                       OR s.session_id IN (SELECT session_id FROM events_fts WHERE events_fts MATCH ?{fts_idx}))"
-            ));
-        } else {
-            where_sql.push_str(&format!(
-                " AND (COALESCE(s.title,'') LIKE ?{like_idx}
-                       OR COALESCE(r.display_name,'') LIKE ?{like_idx}
-                       OR COALESCE(s.model_primary,'') LIKE ?{like_idx}
-                       OR s.session_id LIKE ?{like_idx})"
-            ));
-        }
-    }
 
-    let count_sql = format!(
-        "SELECT COUNT(*) FROM sessions s LEFT JOIN repos r ON r.repo_id = s.repo_id {where_sql}"
-    );
-    let total_matching: usize = conn
-        .query_row(
-            &count_sql,
-            rusqlite::params_from_iter(bind_vals.iter()),
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as usize;
-
+    // Query rules are evaluated in Rust, so only the unfiltered listing may be capped in SQL.
+    let limit_sql = if parsed.is_empty() { "LIMIT 500" } else { "" };
     let sql = format!(
         "SELECT s.session_id, s.title, s.agent_kind, s.status,
                 n.hostname, s.node_id, n.cluster_name,
                 r.display_name, s.git_branch, s.model_primary, s.updated_at,
                 s.turn_count, s.tool_call_count, s.error_count,
                 s.tokens_input, s.tokens_output, s.tokens_cache_read,
-                s.cost_usd_micros, s.pinned, s.collection
+                s.cost_usd_micros, s.pinned, s.collection, s.tags_json
          FROM sessions s
          LEFT JOIN nodes n ON n.node_id = s.node_id
          LEFT JOIN repos r ON r.repo_id = s.repo_id
          {where_sql}
          ORDER BY s.pinned DESC, s.updated_at DESC
-         LIMIT 500"
+         {limit_sql}"
     );
 
     let mut sessions = Vec::new();
@@ -1950,6 +2032,7 @@ fn query_local_sessions_inner(
                 cost_usd_micros: r.get(17)?,
                 pinned: r.get::<_, i64>(18).unwrap_or(0) != 0,
                 collection: r.get(19)?,
+                tags: search::parse_tags_json(&r.get::<_, String>(20).unwrap_or_default()),
                 match_snippet: None,
                 match_count: 0,
             })
@@ -1959,80 +2042,118 @@ fn query_local_sessions_inner(
         }
     }
 
-    // Populate exact FTS5 hit counts + best BM25-ranked excerpt snippet for every matching session!
-    // (Note: SQLite FTS5 prohibits snippet() inside GROUP BY, so run COUNT and snippet as two fast queries.)
-    if let Some(ref fq) = fts_q {
-        if !sessions.is_empty() {
-            let mut count_map: std::collections::HashMap<String, usize> =
-                std::collections::HashMap::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT session_id, COUNT(*) FROM events_fts WHERE events_fts MATCH ?1 GROUP BY session_id",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![fq], |r| {
-                    Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?.max(0) as usize))
-                }) {
-                    for (sid, cnt) in rows.flatten() {
-                        count_map.insert(sid, cnt);
-                    }
-                }
-            }
+    if parsed.is_empty() {
+        let count_sql = format!(
+            "SELECT COUNT(*) FROM sessions s LEFT JOIN repos r ON r.repo_id = s.repo_id {where_sql}"
+        );
+        let total = conn
+            .query_row(
+                &count_sql,
+                rusqlite::params_from_iter(bind_vals.iter()),
+                |r| r.get::<_, i64>(0),
+            )
+            .unwrap_or(0)
+            .max(0) as usize;
+        return Ok((sessions, total));
+    }
 
-            let mut snip_map: std::collections::HashMap<String, String> =
-                std::collections::HashMap::new();
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT session_id, snippet(events_fts, 2, '', '', '…', 20), COALESCE(file_path,''), COALESCE(tool_name,'')
-                 FROM events_fts
-                 WHERE events_fts MATCH ?1
-                 ORDER BY bm25(events_fts)
-                 LIMIT 400",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![fq], |r| {
-                    Ok((
-                        r.get::<_, String>(0)?,
-                        r.get::<_, Option<String>>(1)?.unwrap_or_default(),
-                        r.get::<_, String>(2)?,
-                        r.get::<_, String>(3)?,
-                    ))
-                }) {
-                    let terms: Vec<String> = query_terms(q)
-                        .into_iter()
-                        .map(|t| t.to_lowercase())
-                        .collect();
-                    for (sid, raw_snip, fp, tool) in rows.flatten() {
-                        if snip_map.contains_key(&sid) {
-                            continue;
-                        }
-                        let cleaned = clean_snippet_text(&raw_snip, 140);
-                        let low = cleaned.to_lowercase();
-                        if !cleaned.is_empty() && terms.iter().any(|t| low.contains(t)) {
-                            snip_map.insert(sid, cleaned);
-                        } else if !fp.is_empty()
-                            && terms.iter().any(|t| fp.to_lowercase().contains(t))
-                        {
-                            snip_map.insert(sid, format!("file: {}", truncate_chars(&fp, 120)));
-                        } else if !tool.is_empty()
-                            && terms.iter().any(|t| tool.to_lowercase().contains(t))
-                        {
-                            snip_map.insert(sid, format!("tool: {tool}"));
-                        } else if !cleaned.is_empty() {
-                            snip_map.insert(sid, cleaned);
-                        }
-                    }
-                }
-            }
+    // FTS5 narrows which sessions need their transcript read; the parsed query then decides.
+    let prefilters: Vec<Option<HashSet<String>>> = parsed
+        .fts_groups()
+        .into_iter()
+        .map(|fts| fts.and_then(|fq| fts_session_ids(conn, &fq)))
+        .collect();
+    let needs_events = parsed.needs_events();
+    let wants_excerpt = parsed.has_positive_text();
+    let mut matched_sessions = Vec::new();
+    for mut s in sessions {
+        let meta = s.search_doc();
+        let possible = parsed.groups.iter().zip(&prefilters).all(|(group, ids)| {
+            ids.as_ref().is_none_or(|ids| ids.contains(&s.session_id))
+                || group.iter().any(|l| l.hits(&meta))
+        });
+        if !possible {
+            continue;
+        }
+        let events = if needs_events {
+            load_session_events(conn, &s.session_id)
+        } else {
+            Vec::new()
+        };
+        let docs: Vec<Doc<'_>> = events.iter().map(EventItem::search_doc).collect();
+        let Some(hits) = parsed.match_session(&meta, &docs) else {
+            continue;
+        };
+        if wants_excerpt {
+            s.match_count = hits.len();
+            s.match_snippet = excerpt_for_hits(&parsed, &events, &hits);
+        }
+        matched_sessions.push(s);
+    }
+    let total = matched_sessions.len();
+    Ok((matched_sessions, total))
+}
 
-            for s in &mut sessions {
-                if let Some(cnt) = count_map.remove(&s.session_id) {
-                    s.match_count = cnt;
-                }
-                if let Some(snip) = snip_map.remove(&s.session_id) {
-                    s.match_snippet = Some(snip);
-                }
+/// Sessions with an FTS5 hit, or `None` when the index cannot answer (caller scans instead).
+fn fts_session_ids(conn: &Connection, fts_query: &str) -> Option<HashSet<String>> {
+    let mut stmt = conn
+        .prepare("SELECT DISTINCT session_id FROM events_fts WHERE events_fts MATCH ?1")
+        .ok()?;
+    let rows = stmt
+        .query_map(params![fts_query], |r| r.get::<_, String>(0))
+        .ok()?;
+    rows.collect::<Result<_, _>>().ok()
+}
+
+fn load_session_events(conn: &Connection, session_id: &str) -> Vec<EventItem> {
+    let Ok(mut stmt) = conn.prepare_cached(
+        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
+         FROM events WHERE session_id = ?1 ORDER BY seq ASC",
+    ) else {
+        return Vec::new();
+    };
+    let rows = stmt.query_map(params![session_id], |r| {
+        Ok(EventItem {
+            seq: r.get(0)?,
+            event_type: r.get(1)?,
+            tool_name: r.get(2)?,
+            file_path: r.get(3)?,
+            content_text: r.get(4)?,
+            created_at: r.get(5)?,
+        })
+    });
+    rows.map(|rows| rows.filter_map(Result::ok).collect())
+        .unwrap_or_default()
+}
+
+/// One-line excerpt around the first match, preferring conversation over tool output.
+fn excerpt_for_hits(parsed: &ParsedQuery, events: &[EventItem], hits: &[usize]) -> Option<String> {
+    let is_chat = |i: &usize| matches!(events[*i].event_type.as_str(), "user" | "assistant");
+    let ordered = hits
+        .iter()
+        .filter(|i| is_chat(i))
+        .chain(hits.iter().filter(|i| !is_chat(i)));
+    for &i in ordered {
+        let ev = &events[i];
+        if let Some(text) = ev.content_text.as_deref() {
+            if let Some(m) = parsed.first_match(text) {
+                let start = text[..m.start]
+                    .char_indices()
+                    .rev()
+                    .nth(39)
+                    .map_or(0, |(b, _)| b);
+                let window: String = text[start..].chars().take(400).collect();
+                let lead = if start > 0 { "…" } else { "" };
+                return Some(format!("{lead}{}", clean_snippet_text(&window, 140)));
+            }
+        }
+        for (label, value) in [("file", &ev.file_path), ("tool", &ev.tool_name)] {
+            if let Some(v) = value.as_deref().filter(|v| parsed.first_match(v).is_some()) {
+                return Some(format!("{label}: {}", truncate_chars(v, 120)));
             }
         }
     }
-
-    Ok((sessions, total_matching))
+    None
 }
 
 fn direct_fetch_sessions(
@@ -2053,7 +2174,7 @@ fn direct_fetch_sessions(
                 total_matching,
                 latency_us: start.elapsed().as_micros() as u64,
                 transport: "SQLite WAL ABI".into(),
-                error: None,
+                error: ParsedQuery::parse(query, Domain::Sessions).error,
             });
             first
         }
@@ -2171,7 +2292,7 @@ fn direct_fetch_detail(
     });
 }
 
-/// Searches ALL events inside a single session directly via SQLite WAL ABI (supports multi-term AND matching).
+/// Searches ALL events inside a single session directly via SQLite WAL ABI (same rules as global search).
 pub fn search_local_session_events_sync(
     conn_opt: Option<&Connection>,
     session_id: &str,
@@ -2188,54 +2309,13 @@ pub fn search_local_session_events_sync(
             Err(_) => return (Vec::new(), 0),
         },
     };
-    let terms = query_terms(query);
-    if terms.is_empty() {
+    let parsed = ParsedQuery::parse(query, Domain::Events);
+    if parsed.is_empty() {
         return (Vec::new(), 0);
     }
-
-    let mut where_sql = String::from("WHERE session_id = ?1");
-    let mut binds: Vec<String> = vec![session_id.to_string()];
-    for t in &terms {
-        binds.push(format!("%{t}%"));
-        let idx = binds.len();
-        where_sql.push_str(&format!(
-            " AND (COALESCE(content_text,'') LIKE ?{idx}
-                   OR COALESCE(tool_name,'') LIKE ?{idx}
-                   OR COALESCE(file_path,'') LIKE ?{idx}
-                   OR event_type LIKE ?{idx})"
-        ));
-    }
-
-    let count_sql = format!("SELECT COUNT(*) FROM events {where_sql}");
-    let total: usize = conn
-        .query_row(
-            &count_sql,
-            rusqlite::params_from_iter(binds.iter()),
-            |r| r.get::<_, i64>(0),
-        )
-        .unwrap_or(0)
-        .max(0) as usize;
-
-    let sql = format!(
-        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
-         FROM events {where_sql}
-         ORDER BY seq ASC LIMIT 300"
-    );
-    let mut events = Vec::new();
-    if let Ok(mut stmt) = conn.prepare(&sql) {
-        if let Ok(rows) = stmt.query_map(rusqlite::params_from_iter(binds.iter()), |r| {
-            Ok(EventItem {
-                seq: r.get(0)?,
-                event_type: r.get(1)?,
-                tool_name: r.get(2)?,
-                file_path: r.get(3)?,
-                content_text: r.get(4)?,
-                created_at: r.get(5)?,
-            })
-        }) {
-            events = rows.filter_map(Result::ok).collect();
-        }
-    }
+    let mut events = load_session_events(conn, session_id);
+    events.retain(|ev| parsed.matches(&ev.search_doc()));
+    let total = events.len();
     (events, total)
 }
 
@@ -2265,48 +2345,32 @@ fn do_search_session_events(
     tx: &Sender<WorkerEvent>,
 ) {
     let start = Instant::now();
-    let terms: Vec<String> = query_terms(query)
-        .into_iter()
-        .map(|t| t.to_lowercase())
-        .collect();
-    if terms.is_empty() {
-        return;
-    }
+    let parsed_q = ParsedQuery::parse(query, Domain::Events);
     let mut req = client.get(format!("{hub}/v1/sessions/{}", pct_encode(session_id)));
     if let Some(t) = token {
         req = req.bearer_auth(t);
     }
-    if let Ok(resp) = req.send().and_then(|r| r.error_for_status()) {
-        #[derive(Deserialize)]
-        struct Resp {
-            events: Vec<EventItem>,
-        }
-        if let Ok(parsed) = resp.json::<Resp>() {
-            let matched: Vec<EventItem> = parsed
-                .events
-                .into_iter()
-                .filter(|ev| {
-                    let hay = format!(
-                        "{} {} {} {}",
-                        ev.event_type,
-                        ev.tool_name.as_deref().unwrap_or(""),
-                        ev.file_path.as_deref().unwrap_or(""),
-                        ev.content_text.as_deref().unwrap_or("")
-                    )
-                    .to_lowercase();
-                    terms.iter().all(|t| hay.contains(t))
-                })
-                .collect();
-            let total_matches = matched.len();
-            let _ = tx.send(WorkerEvent::SessionSearchLoaded {
-                session_id: session_id.to_string(),
-                query: query.to_string(),
-                events: matched,
-                total_matches,
-                latency_us: start.elapsed().as_micros() as u64,
-            });
-        }
+    #[derive(Deserialize)]
+    struct Resp {
+        events: Vec<EventItem>,
     }
+    let mut events = if parsed_q.is_empty() {
+        Vec::new()
+    } else {
+        req.send()
+            .and_then(|r| r.error_for_status())
+            .and_then(|r| r.json::<Resp>())
+            .map(|r| r.events)
+            .unwrap_or_default()
+    };
+    events.retain(|ev| parsed_q.matches(&ev.search_doc()));
+    let _ = tx.send(WorkerEvent::SessionSearchLoaded {
+        session_id: session_id.to_string(),
+        query: query.to_string(),
+        total_matches: events.len(),
+        events,
+        latency_us: start.elapsed().as_micros() as u64,
+    });
 }
 
 fn query_local_memories_inner(conn_opt: Option<&Connection>, query: &str) -> Vec<MemoryItem> {
@@ -2321,51 +2385,35 @@ fn query_local_memories_inner(conn_opt: Option<&Connection>, query: &str) -> Vec
             Err(_) => return Vec::new(),
         },
     };
-    let q = query.trim();
-    let mut memories = Vec::new();
-    let map_row = |r: &rusqlite::Row<'_>| {
-        Ok(MemoryItem {
-            memory_id: r.get(0)?,
-            title: r.get(1)?,
-            content: r.get(2)?,
-            scope: r.get(3)?,
-            repo_name: r.get(4)?,
-            pinned: r.get::<_, i64>(5).unwrap_or(0) != 0,
-            updated_at: r.get(6)?,
-        })
-    };
-    if q.is_empty() {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT memory_id, title, content, scope, repo_name, pinned, updated_at
-             FROM memories ORDER BY pinned DESC, updated_at DESC LIMIT 300",
-        ) {
-            if let Ok(rows) = stmt.query_map([], map_row) {
-                memories = rows.filter_map(Result::ok).collect();
-            }
-        }
-    } else {
-        let like = format!("%{q}%");
-        if let Some(fts) = fts5_escape(q) {
-            if let Ok(mut stmt) = conn.prepare(
-                "SELECT memory_id, title, content, scope, repo_name, pinned, updated_at
-                 FROM memories
-                 WHERE title LIKE ?1 OR content LIKE ?1 OR COALESCE(repo_name,'') LIKE ?1
-                    OR memory_id IN (SELECT memory_id FROM memories_fts WHERE memories_fts MATCH ?2)
-                 ORDER BY pinned DESC, updated_at DESC LIMIT 300",
-            ) {
-                if let Ok(rows) = stmt.query_map(params![like, fts], map_row) {
-                    memories = rows.filter_map(Result::ok).collect();
-                }
-            }
-        } else if let Ok(mut stmt) = conn.prepare(
-            "SELECT memory_id, title, content, scope, repo_name, pinned, updated_at
-             FROM memories
-             WHERE title LIKE ?1 OR content LIKE ?1 OR COALESCE(repo_name,'') LIKE ?1
-             ORDER BY pinned DESC, updated_at DESC LIMIT 300",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![like], map_row) {
-                memories = rows.filter_map(Result::ok).collect();
-            }
+    let parsed = ParsedQuery::parse(query, Domain::Memories);
+    let limit_sql = if parsed.is_empty() { "LIMIT 300" } else { "" };
+    let sql = format!(
+        "SELECT memory_id, title, content, scope, repo_name, pinned, updated_at,
+                kind, source_agent, collection, tags_json
+         FROM memories ORDER BY pinned DESC, updated_at DESC {limit_sql}"
+    );
+    let mut memories: Vec<MemoryItem> = Vec::new();
+    if let Ok(mut stmt) = conn.prepare(&sql) {
+        if let Ok(rows) = stmt.query_map([], |r| {
+            Ok(MemoryItem {
+                memory_id: r.get(0)?,
+                title: r.get(1)?,
+                content: r.get(2)?,
+                scope: r.get(3)?,
+                repo_name: r.get(4)?,
+                pinned: r.get::<_, i64>(5).unwrap_or(0) != 0,
+                updated_at: r.get(6)?,
+                kind: r.get(7)?,
+                source_agent: r.get(8)?,
+                collection: r.get(9)?,
+                tags: search::parse_tags_json(&r.get::<_, String>(10).unwrap_or_default()),
+            })
+        }) {
+            // Memories are few and short, so an exact scan beats an index round trip.
+            memories = rows
+                .filter_map(Result::ok)
+                .filter(|m| parsed.matches(&m.search_doc()))
+                .collect();
         }
     }
     memories
@@ -2731,6 +2779,10 @@ fn do_fetch_facets(client: &Client, token: Option<&str>, hub: &str, tx: &Sender<
             repos: Vec<(String, usize)>,
             #[serde(default)]
             collections: Vec<(String, usize)>,
+            #[serde(default)]
+            tags: Vec<(String, usize)>,
+            #[serde(default)]
+            memory_tags: Vec<(String, usize)>,
         }
         if let Ok(s) = resp.json::<SummaryResp>() {
             let total = if s.sessions_total > 0 {
@@ -2744,6 +2796,8 @@ fn do_fetch_facets(client: &Client, token: Option<&str>, hub: &str, tx: &Sender<
                     agents: s.agents,
                     repos: s.repos,
                     collections: s.collections,
+                    tags: s.tags,
+                    memory_tags: s.memory_tags,
                 },
             });
             let _ = tx.send(WorkerEvent::PeerCountsUpdated {
@@ -2767,8 +2821,11 @@ fn do_fetch_sessions(
 ) -> Option<String> {
     let start = Instant::now();
     let mut params: Vec<(&str, String)> = vec![("limit", "250".into())];
-    if !query.trim().is_empty() {
-        params.push(("q", query.trim().to_string()));
+    // Older hubs only understand plain text, so richer rules are applied to the returned rows.
+    let parsed_q = ParsedQuery::parse(query, Domain::Sessions);
+    let remote_text = parsed_q.remote_text();
+    if !remote_text.is_empty() {
+        params.push(("q", remote_text));
     }
     if !agent.is_empty() {
         params.push(("agent", agent.to_string()));
@@ -2792,16 +2849,27 @@ fn do_fetch_sessions(
                 total: Option<usize>,
             }
             match resp.json::<Resp>() {
-                Ok(parsed) => {
+                Ok(mut parsed) => {
+                    let fetched = parsed.sessions.len();
+                    parsed
+                        .sessions
+                        .retain(|s| parsed_q.matches_remote_meta(&s.search_doc()));
                     let first = parsed.sessions.first().map(|s| s.session_id.clone());
-                    let count = parsed.total.unwrap_or(parsed.sessions.len());
+                    let count = match parsed.total {
+                        Some(total) if parsed.sessions.len() == fetched => total,
+                        _ => parsed.sessions.len(),
+                    };
                     let _ = tx.send(WorkerEvent::SessionsLoaded {
                         connected: true,
                         sessions: parsed.sessions,
                         total_matching: count,
                         latency_us: start.elapsed().as_micros() as u64,
-                        transport: "Remote Peer".into(),
-                        error: None,
+                        transport: if parsed_q.remote_is_partial() {
+                            "Remote Peer · transcript rules checked on metadata only".into()
+                        } else {
+                            "Remote Peer".into()
+                        },
+                        error: parsed_q.error.clone(),
                     });
                     first
                 }
@@ -2871,8 +2939,10 @@ fn do_fetch_memories(
     tx: &Sender<WorkerEvent>,
 ) {
     let mut req = client.get(format!("{hub}/v1/memories"));
-    if !query.trim().is_empty() {
-        req = req.query(&[("q", query.trim())]);
+    let parsed_q = ParsedQuery::parse(query, Domain::Memories);
+    let remote_text = parsed_q.remote_text();
+    if !remote_text.is_empty() {
+        req = req.query(&[("q", remote_text)]);
     }
     if let Some(t) = token {
         req = req.bearer_auth(t);
@@ -2882,7 +2952,10 @@ fn do_fetch_memories(
         struct Resp {
             memories: Vec<MemoryItem>,
         }
-        if let Ok(parsed) = resp.json::<Resp>() {
+        if let Ok(mut parsed) = resp.json::<Resp>() {
+            parsed
+                .memories
+                .retain(|m| parsed_q.matches(&m.search_doc()));
             let _ = tx.send(WorkerEvent::MemoriesLoaded {
                 memories: parsed.memories,
             });
@@ -3179,5 +3252,118 @@ mod tests {
             resolve_web_url("https://peer.example:5443/", None, None, None),
             Some("https://peer.example:5443".into())
         );
+    }
+
+    fn search_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            r#"CREATE TABLE nodes (node_id TEXT, hostname TEXT, cluster_name TEXT);
+             CREATE TABLE repos (repo_id TEXT, display_name TEXT);
+             CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY, title TEXT, agent_kind TEXT, status TEXT DEFAULT 'idle',
+                 node_id TEXT DEFAULT 'n', repo_id TEXT, git_branch TEXT, model_primary TEXT,
+                 updated_at INTEGER, turn_count INTEGER DEFAULT 0, tool_call_count INTEGER DEFAULT 0,
+                 error_count INTEGER DEFAULT 0, tokens_input INTEGER DEFAULT 0,
+                 tokens_output INTEGER DEFAULT 0, tokens_cache_read INTEGER DEFAULT 0,
+                 cost_usd_micros INTEGER DEFAULT 0, pinned INTEGER DEFAULT 0, collection TEXT,
+                 tags_json TEXT NOT NULL DEFAULT '[]', archived INTEGER DEFAULT 0);
+             CREATE TABLE events (
+                 session_id TEXT, seq INTEGER, event_type TEXT, tool_name TEXT, file_path TEXT,
+                 content_text TEXT, created_at INTEGER DEFAULT 0);
+             CREATE VIRTUAL TABLE events_fts USING fts5(
+                 event_id UNINDEXED, session_id UNINDEXED, content_text, tool_name, file_path,
+                 session_title, tokenize="porter unicode61 tokenchars '-_./:'");
+             CREATE TABLE memories (
+                 memory_id TEXT, title TEXT, content TEXT, kind TEXT DEFAULT 'memory',
+                 scope TEXT DEFAULT 'global', source_agent TEXT DEFAULT 'kiroku', repo_name TEXT,
+                 collection TEXT, tags_json TEXT DEFAULT '[]', pinned INTEGER DEFAULT 0,
+                 updated_at INTEGER DEFAULT 0);
+             INSERT INTO repos VALUES ('r', 'kuro-ui');
+             INSERT INTO sessions (session_id, title, agent_kind, repo_id, updated_at, tags_json) VALUES
+                 ('s1', 'Contrast work', 'pi', 'r', 3, '["ui","Foo Bar"]'),
+                 ('s2', 'Deploy', 'codex', NULL, 2, 'broken'),
+                 ('s3', 'Misc', 'pi', NULL, 1, '["ui"]');
+             INSERT INTO events (session_id, seq, event_type, tool_name, file_path, content_text) VALUES
+                 ('s1', 1, 'user', NULL, NULL, 'running the exact phrase here'),
+                 ('s1', 2, 'tool_call', 'bash', 'src/main.rs', 'cargo test v42'),
+                 ('s2', 1, 'user', NULL, NULL, 'phrase the exact'),
+                 ('s2', 2, 'assistant', NULL, NULL, 'deployment done');
+             INSERT INTO events_fts
+                 SELECT seq, session_id, content_text, tool_name, file_path, '' FROM events;
+             INSERT INTO memories (memory_id, title, content, tags_json) VALUES
+                 ('m1', 'Theme', 'prefers sumi', '["ui"]'), ('m2', 'Port', 'uses 8080', '{}');"#,
+        )
+        .unwrap();
+        conn
+    }
+
+    #[test]
+    fn session_search_applies_every_rule_with_accurate_counts() {
+        let conn = search_db();
+        let ids = |q: &str| {
+            let (rows, total) = query_local_sessions_inner(Some(&conn), q, "", "", "").unwrap();
+            assert_eq!(rows.len(), total, "{q}");
+            rows.into_iter().map(|s| s.session_id).collect::<Vec<_>>()
+        };
+        assert_eq!(ids(""), ["s1", "s2", "s3"]);
+        assert_eq!(ids("exact phrase"), ["s1", "s2"]);
+        assert_eq!(ids("\"exact phrase\""), ["s1"]);
+        assert_eq!(ids("runni"), ["s1"]);
+        assert_eq!(ids("phrase -deployment"), ["s1"]);
+        assert_eq!(ids("/v\\d+/"), ["s1"]);
+        assert_eq!(ids("depl* OR contrast"), ["s1", "s2"]);
+        assert_eq!(ids("agent:pi -repo:kuro"), ["s3"]);
+        assert_eq!(ids("file:*.rs tool:bash"), ["s1"]);
+        assert_eq!(ids("#ui"), ["s1", "s3"]);
+        assert_eq!(ids("tag:\"foo bar\""), ["s1"]);
+        assert_eq!(ids("-tag:ui"), ["s2"]);
+        assert!(ids("re:(").is_empty());
+
+        let (rows, _) = query_local_sessions_inner(Some(&conn), "exact", "pi", "", "").unwrap();
+        assert_eq!(rows.len(), 1);
+        assert_eq!(rows[0].match_count, 1);
+        assert!(rows[0].match_snippet.as_deref().unwrap().contains("exact"));
+    }
+
+    #[test]
+    fn filtered_results_are_not_cut_off_by_the_listing_limit() {
+        let conn = search_db();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i + 1 FROM n WHERE i < 600)
+             INSERT INTO sessions (session_id, title, agent_kind, updated_at)
+                 SELECT 'x' || i, 'bulk', 'pi', 100 + i FROM n;",
+        )
+        .unwrap();
+        let run = |q: &str| query_local_sessions_inner(Some(&conn), q, "", "", "").unwrap();
+        assert_eq!(run("title:bulk").1, 600);
+        assert_eq!(run("#ui").0.len(), 2);
+        let (rows, total) = run("");
+        assert_eq!((rows.len(), total), (500, 603));
+    }
+
+    #[test]
+    fn event_and_memory_search_share_the_rules() {
+        let conn = search_db();
+        let seqs = |q: &str| {
+            let (rows, total) = search_local_session_events_sync(Some(&conn), "s1", q);
+            assert_eq!(rows.len(), total);
+            rows.into_iter().map(|e| e.seq).collect::<Vec<_>>()
+        };
+        assert_eq!(seqs("role:user"), [1]);
+        assert_eq!(seqs("/v\\d+/ tool:bash"), [2]);
+        assert_eq!(seqs("phrase OR cargo"), [1, 2]);
+        assert_eq!(seqs("-phrase"), [2]);
+
+        let mems = |q: &str| {
+            let rows = query_local_memories_inner(Some(&conn), q);
+            rows.into_iter().map(|m| m.memory_id).collect::<Vec<_>>()
+        };
+        assert_eq!(mems("#ui"), ["m1"]);
+        assert_eq!(mems("kind:memory -#ui"), ["m2"]);
+        assert_eq!(mems("/80+/"), ["m2"]);
+
+        let facets = query_local_facets_inner(Some(&conn));
+        assert_eq!(facets.tags, [("ui".to_string(), 2), ("Foo Bar".to_string(), 1)]);
+        assert_eq!(facets.memory_tags, [("ui".to_string(), 1)]);
     }
 }

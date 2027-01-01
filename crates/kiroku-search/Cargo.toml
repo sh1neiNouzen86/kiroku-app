@@ -1,0 +1,12 @@
+[package]
+name = "kiroku-search"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+authors.workspace = true
+repository.workspace = true
+description = "Shared query parser, regex engine, tag matcher, and FTS5 compiler for Kiroku (zero UI dependencies)"
+
+[dependencies]
+regex = "1"
+serde_json = "1"

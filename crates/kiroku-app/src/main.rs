@@ -1,13 +1,19 @@
 mod blocks;
 mod client;
+mod searchbox;
+mod updater;
 
 use blocks::{parse_event, ParsedEvent, RenderBlock};
 use client::{
     format_compact_int, format_hms, format_latency_us, format_micros_usd, format_relative_time,
-    load_local_snapshot_sync, local_cluster_name, query_terms, read_from_clipboard,
+    load_local_snapshot_sync, local_cluster_name, read_from_clipboard,
     sanitize_single_line, search_local_session_events_sync, truncate_chars, web_ui_url,
     BurnSummary, EventItem, HubWorker, MemoryItem, PeerItem, PricingInfo, ScopeFacets, SessionItem,
     WorkerCmd, WorkerEvent, LOCAL_ABI_URI,
+};
+use kiroku_search::{self as search, Domain, Field, ParsedQuery, TagInput};
+use searchbox::{
+    badges_width, chip_row, nav_button, search_box, tag_badges, SearchPalette, CHIP_H,
 };
 use kuro_ui::{
     anim_id, run, Breakpoint, ButtonVariant, Canvas, ChromeStyle, Color, FrameInfo, IconKind,
@@ -18,6 +24,7 @@ use std::collections::{HashMap, HashSet};
 use std::io::Write;
 use std::path::Path;
 use std::process::{Command, Stdio};
+use std::rc::Rc;
 
 const NAV_ITEMS: &[NavItem<'static>] = &[
     NavItem {
@@ -110,7 +117,18 @@ struct KirokuDesktop {
     hub_dropdown_open: bool,
 
     search_query: String,
+    /// Char index of the text cursor in `search_query`.
+    search_cursor: usize,
     search_focused: bool,
+    /// Arrow keys moved the list selection since the query was last edited.
+    search_navigated: bool,
+    /// The next session results start at the top instead of keeping the selection.
+    reset_selection: bool,
+    tag_suggest_idx: usize,
+    /// `search_query` parsed for each list, and `session_search_query` parsed for the transcript.
+    sessions_rules: Rc<ParsedQuery>,
+    memories_rules: Rc<ParsedQuery>,
+    find_rules: Rc<ParsedQuery>,
     agent_filter: String,
     repo_filter: String,
     collection_filter: String,
@@ -131,6 +149,7 @@ struct KirokuDesktop {
     confirm_bulk_nuke: bool,
     sessions_scroll: f32,
     last_sessions_vp_h: f32,
+    sessions_row_pitch: f32,
 
     detail_open: bool,
     detail_mode: DetailOpenMode,
@@ -149,11 +168,15 @@ struct KirokuDesktop {
 
     // In-session transcript search + highlighting
     session_search_query: String,
+    session_search_cursor: usize,
     session_search_focused: bool,
     session_search_events: Vec<EventItem>,
     session_search_total: usize,
+    /// Index into `session_search_events` (never into `events`).
     session_search_idx: usize,
     session_search_only_matches: bool,
+    /// Scroll to the active match once its card can be laid out.
+    scroll_to_match: bool,
     pending_fetches: usize,
 
     memories: Vec<MemoryItem>,
@@ -169,6 +192,7 @@ struct KirokuDesktop {
     pricing: PricingInfo,
 
     cluster_scroll: f32,
+    updater: updater::UpdaterState,
 
     transport_label: String,
     last_latency_us: u64,
@@ -185,7 +209,10 @@ impl KirokuDesktop {
             .trim_end_matches('/')
             .to_string();
 
-        let worker = HubWorker::spawn();
+        Self::with_worker(HubWorker::spawn(), hub, auto_fetch)
+    }
+
+    fn with_worker(worker: HubWorker, hub: String, auto_fetch: bool) -> Self {
         if auto_fetch {
             let _ = worker.tx.send(WorkerCmd::RefreshAll {
                 hub: hub.clone(),
@@ -209,7 +236,14 @@ impl KirokuDesktop {
             peers: Vec::new(),
             hub_dropdown_open: false,
             search_query: String::new(),
+            search_cursor: 0,
             search_focused: false,
+            search_navigated: false,
+            reset_selection: false,
+            tag_suggest_idx: 0,
+            sessions_rules: Rc::default(),
+            memories_rules: Rc::default(),
+            find_rules: Rc::default(),
             agent_filter: String::new(),
             repo_filter: String::new(),
             collection_filter: String::new(),
@@ -229,6 +263,7 @@ impl KirokuDesktop {
             confirm_bulk_nuke: false,
             sessions_scroll: 0.0,
             last_sessions_vp_h: 600.0,
+            sessions_row_pitch: 59.0,
             detail_open: false,
             detail_mode: DetailOpenMode::Side,
             detail_session_id: String::new(),
@@ -244,11 +279,13 @@ impl KirokuDesktop {
             cards_dirty: true,
             confirm_nuke_sid: None,
             session_search_query: String::new(),
+            session_search_cursor: 0,
             session_search_focused: false,
             session_search_events: Vec::new(),
             session_search_total: 0,
             session_search_idx: 0,
             session_search_only_matches: true,
+            scroll_to_match: false,
             pending_fetches: if auto_fetch { 1 } else { 0 },
             memories: Vec::new(),
             selected_memory: 0,
@@ -261,6 +298,7 @@ impl KirokuDesktop {
             burn_scroll: 0.0,
             pricing: PricingInfo::default(),
             cluster_scroll: 0.0,
+            updater: updater::UpdaterState::new(auto_fetch),
             transport_label: "Direct ABI".into(),
             last_latency_us: 0,
             status_msg: "Opening local SQLite WAL store…".into(),
@@ -305,8 +343,15 @@ impl KirokuDesktop {
     }
 
     fn drain_worker(&mut self) {
+        if let Some((message, is_error)) = self.updater.drain() {
+            self.status_msg = message;
+            self.status_is_err = is_error;
+        }
         while let Ok(ev) = self.worker.rx.try_recv() {
             match ev {
+                WorkerEvent::Superseded => {
+                    self.pending_fetches = self.pending_fetches.saturating_sub(1);
+                }
                 WorkerEvent::PeersLoaded {
                     cluster_name,
                     peers,
@@ -349,8 +394,19 @@ impl KirokuDesktop {
                         .get(self.selected_session)
                         .map(|s| s.session_id.clone());
                     self.sessions = sessions;
+                    let position =
+                        |id: &str| self.sessions.iter().position(|s| s.session_id == id);
+                    // An open transcript keeps its session selected so header and events agree.
+                    let keep = if self.detail_open {
+                        position(&self.detail_session_id)
+                    } else if self.reset_selection {
+                        None
+                    } else {
+                        prev_sid.as_deref().and_then(position)
+                    };
+                    self.selected_session = keep.unwrap_or(0);
+                    self.reset_selection = false;
                     if self.sessions.is_empty() {
-                        self.selected_session = 0;
                         self.detail_session_id.clear();
                         self.events.clear();
                         self.total_session_events = 0;
@@ -361,16 +417,6 @@ impl KirokuDesktop {
                         self.session_search_idx = 0;
                         self.cached_cards.clear();
                         self.cards_dirty = true;
-                    } else if let Some(prev) = prev_sid {
-                        if let Some(pos) =
-                            self.sessions.iter().position(|s| s.session_id == prev)
-                        {
-                            self.selected_session = pos;
-                        } else {
-                            self.selected_session = 0;
-                        }
-                    } else {
-                        self.selected_session = 0;
                     }
                     if let Some(err) = error {
                         self.status_msg = err;
@@ -410,6 +456,7 @@ impl KirokuDesktop {
                         .is_some_and(|s| s.session_id == session_id)
                         || self.detail_session_id.is_empty()
                     {
+                        let switched = self.detail_session_id != session_id;
                         self.detail_session_id = session_id;
                         self.total_session_events = total_events;
                         self.has_more_events = has_more;
@@ -428,6 +475,11 @@ impl KirokuDesktop {
                             self.expanded_events.clear();
                             self.cached_cards.clear();
                             self.cards_dirty = true;
+                            if switched {
+                                self.trigger_session_search();
+                            } else {
+                                self.scroll_to_match = !self.session_search_events.is_empty();
+                            }
                         }
                         self.last_latency_us = latency_us;
                     }
@@ -445,6 +497,7 @@ impl KirokuDesktop {
                         self.session_search_total = total_matches;
                         self.session_search_idx = 0;
                         self.events_scroll = 0.0;
+                        self.scroll_to_match = total_matches > 0;
                         self.cached_cards.clear();
                         self.cards_dirty = true;
                         self.last_latency_us = latency_us;
@@ -525,7 +578,7 @@ impl KirokuDesktop {
         self.selected_session = idx;
         self.confirm_nuke_sid = None;
         // Scroll into view
-        let row_pitch = 56.0;
+        let row_pitch = self.sessions_row_pitch;
         let item_top = idx as f32 * row_pitch;
         let item_bot = item_top + row_pitch;
         if item_top < self.sessions_scroll {
@@ -552,38 +605,133 @@ impl KirokuDesktop {
                 hub: self.active_hub_url.clone(),
                 session_id: sid.clone(),
             });
-            // Auto-seed in-session search from active global search query so matches highlight immediately!
-            if !self.search_query.trim().is_empty() {
-                self.session_search_query = self.search_query.trim().to_string();
+            // Seed in-session find with the transcript part of the global query so hits show at once.
+            let seed = self.find_seed();
+            if !seed.is_empty() {
+                self.set_find_query(seed);
                 self.session_search_only_matches = true;
-                self.pending_fetches += 1;
-                let _ = self.worker.tx.send(WorkerCmd::SearchSessionEvents {
-                    hub: self.active_hub_url.clone(),
-                    session_id: sid,
-                    query: self.session_search_query.clone(),
-                });
-            } else if !self.session_search_query.trim().is_empty() {
-                self.pending_fetches += 1;
-                let _ = self.worker.tx.send(WorkerCmd::SearchSessionEvents {
-                    hub: self.active_hub_url.clone(),
-                    session_id: sid,
-                    query: self.session_search_query.clone(),
-                });
             }
-        } else if !self.search_query.trim().is_empty() && self.session_search_query.trim().is_empty()
-        {
-            self.session_search_query = self.search_query.trim().to_string();
-            self.session_search_only_matches = true;
             self.trigger_session_search();
+        } else if self.session_search_query.trim().is_empty() {
+            let seed = self.find_seed();
+            if !seed.is_empty() {
+                self.set_find_query(seed);
+                self.session_search_only_matches = true;
+                self.trigger_session_search();
+            }
+        }
+    }
+
+    fn find_seed(&self) -> String {
+        ParsedQuery::parse(&self.search_query, Domain::Sessions).event_seed()
+    }
+
+    fn set_find_query(&mut self, query: String) {
+        self.session_search_cursor = query.chars().count();
+        self.session_search_query = query;
+    }
+
+    fn set_search_query(&mut self, query: String) {
+        self.search_cursor = query.chars().count();
+        self.search_query = query;
+        self.trigger_search();
+    }
+
+    /// Re-parses the queries whose text changed.
+    fn sync_rules(&mut self) {
+        if self.sessions_rules.raw() != self.search_query {
+            let parse = |d| Rc::new(ParsedQuery::parse(&self.search_query, d));
+            self.sessions_rules = parse(Domain::Sessions);
+            self.memories_rules = parse(Domain::Memories);
+        }
+        if self.find_rules.raw() != self.session_search_query {
+            self.find_rules = Rc::new(ParsedQuery::parse(
+                &self.session_search_query,
+                Domain::Events,
+            ));
+        }
+    }
+
+    /// Domain of the list that the shared search box currently filters.
+    fn search_domain(&self) -> Domain {
+        if self.active_tab == 1 {
+            Domain::Memories
+        } else {
+            Domain::Sessions
+        }
+    }
+
+    /// Edits whichever search box has focus and re-runs its search if the text changed.
+    fn edit_focused_query(&mut self, edit: impl FnOnce(&mut String, &mut usize)) {
+        let in_session = self.session_search_focused;
+        let (query, cursor) = if in_session {
+            (&mut self.session_search_query, &mut self.session_search_cursor)
+        } else {
+            (&mut self.search_query, &mut self.search_cursor)
+        };
+        let before = query.clone();
+        edit(query, cursor);
+        if *query == before {
+            return;
+        }
+        if in_session {
+            self.trigger_session_search();
+        } else {
+            self.trigger_search();
+        }
+    }
+
+    /// The tag token under the cursor with its completions; `None` when nothing is left to complete.
+    fn tag_suggestions(&self) -> Option<(TagInput, Vec<(String, usize)>)> {
+        if !self.search_focused || self.active_tab > 1 {
+            return None;
+        }
+        let domain = self.search_domain();
+        let input = search::tag_input_at(&self.search_query, self.search_cursor, domain)?;
+        let items = search::suggest_tags(&self.facets.known_tags(domain), &input.prefix, 5);
+        let complete = matches!(&items[..], [(t, _)] if t.eq_ignore_ascii_case(&input.prefix));
+        (!complete).then_some((input, items))
+    }
+
+    fn accept_tag_suggestion(&mut self, input: &TagInput, tag: &str) {
+        let (query, cursor) = search::accept_tag(&self.search_query, input, tag);
+        self.search_query = query;
+        self.search_cursor = cursor;
+        self.trigger_search();
+    }
+
+    fn toggle_tag_filter(&mut self, tag: &str) {
+        let query = search::toggle_tag(&self.search_query, tag, self.search_domain());
+        self.set_search_query(query);
+    }
+
+    fn move_list_selection(&mut self, down: bool) {
+        let step = |cur: usize, len: usize| {
+            if down {
+                (cur + 1 < len).then_some(cur + 1)
+            } else {
+                cur.checked_sub(1)
+            }
+        };
+        if self.active_tab == 0 {
+            if let Some(i) = step(self.selected_session, self.sessions.len()) {
+                self.select_session(i);
+            }
+        } else if self.active_tab == 1 {
+            if let Some(i) = step(self.selected_memory, self.memories.len()) {
+                self.select_memory(i);
+            }
         }
     }
 
     fn trigger_session_search(&mut self) {
         self.events_scroll = 0.0;
         self.session_search_idx = 0;
+        self.scroll_to_match = false;
         self.cached_cards.clear();
         self.cards_dirty = true;
-        if self.session_search_query.trim().is_empty() {
+        self.sync_rules();
+        if self.find_rules.is_empty() {
             self.session_search_events.clear();
             self.session_search_total = 0;
             return;
@@ -598,32 +746,78 @@ impl KirokuDesktop {
         }
     }
 
-    fn jump_session_match(&mut self, delta: isize, card_w: f32) {
-        let active_len = self.active_display_events_len();
-        if active_len == 0 {
+    /// Moves to another matching event, wrapping around, in both `Matches` and `All` modes.
+    fn jump_session_match(&mut self, delta: isize) {
+        let n = self.session_search_events.len();
+        if n == 0 {
             return;
         }
-        let next = if delta >= 0 {
-            (self.session_search_idx + delta as usize) % active_len
+        let cur = self.session_search_idx.min(n - 1) as isize;
+        self.session_search_idx = (cur + delta).rem_euclid(n as isize) as usize;
+        self.scroll_to_match = true;
+    }
+
+    /// Position of the active match among the displayed cards, if its event is loaded.
+    fn active_match_card(&self) -> Option<usize> {
+        let seq = self.session_search_events.get(self.session_search_idx)?.seq;
+        if self.using_session_search_filter() {
+            Some(self.session_search_idx)
         } else {
-            (self.session_search_idx + active_len - ((-delta) as usize % active_len)) % active_len
+            self.events.iter().position(|e| e.seq == seq)
+        }
+    }
+
+    fn request_more_events(&mut self) {
+        if !self.has_more_events || self.loading_more_events {
+            return;
+        }
+        if let Some(last_seq) = self.events.last().map(|e| e.seq) {
+            self.loading_more_events = true;
+            self.pending_fetches += 1;
+            let _ = self.worker.tx.send(WorkerCmd::FetchMoreEvents {
+                hub: self.active_hub_url.clone(),
+                session_id: self.detail_session_id.clone(),
+                after_seq: last_seq,
+            });
+        }
+    }
+
+    /// Applies a pending jump with the real card width, so the offset is exact. In `All` mode a match
+    /// beyond the loaded pages keeps the jump pending while further pages are fetched.
+    fn apply_match_scroll(&mut self, card_w: f32, viewport_h: f32) {
+        if !self.scroll_to_match {
+            return;
+        }
+        let Some(idx) = self.active_match_card() else {
+            self.scroll_to_match = self.has_more_events && !self.session_search_events.is_empty();
+            self.request_more_events();
+            return;
         };
-        self.session_search_idx = next;
+        self.scroll_to_match = false;
         self.prepare_card_slots(card_w);
         let mut y = 0.0f32;
-        for i in 0..next {
+        let mut below = 0.0f32;
+        for i in 0..self.cached_cards.len() {
+            // Cards after the target are laid out too, so the scroll range is not underestimated.
+            if i >= idx && below > viewport_h {
+                break;
+            }
             self.materialize_card(i, card_w);
             let h = self.cached_cards[i]
                 .as_ref()
-                .map(|c| c.total_height)
-                .unwrap_or(108.0);
-            y += h + 10.0;
+                .map_or(108.0, |c| c.total_height)
+                + 10.0;
+            if i < idx {
+                y += h;
+            } else {
+                below += h;
+            }
         }
         self.events_scroll = y;
     }
 
     fn using_session_search_filter(&self) -> bool {
-        !self.session_search_query.trim().is_empty() && self.session_search_only_matches
+        !self.find_rules.is_empty() && self.session_search_only_matches
     }
 
     fn active_display_events_len(&self) -> usize {
@@ -694,6 +888,12 @@ impl KirokuDesktop {
     }
 
     fn trigger_search(&mut self) {
+        self.sync_rules();
+        self.search_navigated = false;
+        self.reset_selection = true;
+        self.tag_suggest_idx = 0;
+        self.memories_scroll = 0.0;
+        self.selected_memory = 0;
         self.sessions_scroll = 0.0;
         self.selected_session = 0;
         self.pending_fetches += 1;
@@ -708,6 +908,125 @@ impl KirokuDesktop {
             hub: self.active_hub_url.clone(),
             query: self.search_query.clone(),
         });
+    }
+
+    /// Search box plus, only when needed, tag completions, rule chips and the parse error.
+    /// Returns the height used (38 when idle).
+    fn render_search_header(
+        &mut self,
+        ui: &mut Ui<'_>,
+        (x, y, w): (f32, f32, f32),
+        placeholder: &str,
+        enabled: bool,
+    ) -> f32 {
+        let p = SearchPalette::new(&ui.theme);
+        let resp = search_box(
+            ui,
+            Rect::new(x, y, w, 30.0),
+            &mut self.search_query,
+            &mut self.search_cursor,
+            placeholder,
+            self.search_focused && enabled,
+            enabled,
+        );
+        if resp.pressed {
+            self.search_focused = true;
+            self.session_search_focused = false;
+        }
+        if resp.cleared {
+            self.trigger_search();
+        }
+
+        let mut bottom = y + 30.0;
+        let mut accepted = None;
+        if let Some((input, items)) = self.tag_suggestions().filter(|_| enabled) {
+            bottom += 4.0;
+            if items.is_empty() {
+                ui.canvas.draw_text(
+                    "No matching tags yet — type tag:<name> or #tag",
+                    Rect::new(x + 4.0, bottom, w - 8.0, 18.0),
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    true,
+                    p.muted,
+                );
+                bottom += 18.0;
+            }
+            let active = self.tag_suggest_idx.min(items.len().saturating_sub(1));
+            for (i, (tag, count)) in items.iter().enumerate() {
+                let row = Rect::new(x, bottom, w, 24.0);
+                let hov = ui.is_hovered(row);
+                if i == active || hov {
+                    ui.canvas.fill_rect(row, p.bg_selected);
+                }
+                if i == active {
+                    ui.canvas
+                        .fill_rect(Rect::new(row.x, row.y, 3.0, row.h), p.focus);
+                }
+                let (label_r, count_r) = row.inset_xy(12.0, 0.0).split_right(40.0, 6.0);
+                ui.canvas.draw_text(
+                    &format!("#{tag}"),
+                    label_r,
+                    TextStyle::BodySingleLine,
+                    TextAlign::Left,
+                    true,
+                    p.text,
+                );
+                ui.canvas.draw_text(
+                    &count.to_string(),
+                    count_r,
+                    TextStyle::Mono,
+                    TextAlign::Right,
+                    true,
+                    p.muted,
+                );
+                if ui.clicked(row) {
+                    accepted = Some((input.clone(), tag.clone()));
+                }
+                bottom += 24.0;
+            }
+        }
+
+        let domain = self.search_domain();
+        let rules = match domain {
+            Domain::Memories => self.memories_rules.clone(),
+            _ => self.sessions_rules.clone(),
+        };
+        let mut removed = None;
+        // Skipped for the one frame in which the box was just cleared.
+        if rules.raw() == self.search_query {
+            if !rules.chips.is_empty() {
+                bottom += 6.0;
+                removed = chip_row(ui, Rect::new(x, bottom, w, CHIP_H), &rules.chips, enabled);
+                bottom += CHIP_H;
+            }
+            if let Some(err) = &rules.error {
+                bottom += 2.0;
+                ui.canvas.draw_text(
+                    err,
+                    Rect::new(x + 4.0, bottom, w - 8.0, 18.0),
+                    TextStyle::Caption,
+                    TextAlign::Left,
+                    true,
+                    p.error,
+                );
+                bottom += 18.0;
+            }
+        }
+
+        // Pressing anywhere else drops focus; completions and chips belong to the box.
+        if ui.input.mouse_just_pressed
+            && !Rect::new(x, y, w, bottom - y).contains(ui.input.mouse_x, ui.input.mouse_y)
+        {
+            self.search_focused = false;
+        }
+        if let Some((input, tag)) = accepted {
+            self.accept_tag_suggestion(&input, &tag);
+        } else if let Some(i) = removed {
+            let query = search::remove_token(&self.search_query, &rules.chips[i].span, domain);
+            self.set_search_query(query);
+        }
+        bottom + 8.0 - y
     }
 
     fn prepare_card_slots(&mut self, card_w: f32) {
@@ -741,9 +1060,10 @@ impl KirokuDesktop {
             return;
         };
         let is_expanded = self.expanded_events.contains(&ev.seq);
-        let needles = query_terms(&self.session_search_query);
+        let rules = self.find_rules.clone();
+        let focus_hit = !is_expanded && rules.has_highlights();
         // When expanded OR when centering a collapsed preview on a search hit, parse un-clamped!
-        let parsed: ParsedEvent = parse_event(&ev, self.raw_mode, is_expanded || !needles.is_empty());
+        let parsed: ParsedEvent = parse_event(&ev, self.raw_mode, is_expanded || focus_hit);
         let raw_txt = ev.content_text.as_deref().unwrap_or("");
         let raw_len = raw_txt.len();
         let raw_lines = raw_txt.lines().count();
@@ -758,8 +1078,8 @@ impl KirokuDesktop {
         let max_blocks = if is_expanded { 80 } else { 6 };
 
         for mut b in parsed.blocks.into_iter().take(max_blocks) {
-            if !is_expanded && !needles.is_empty() {
-                b = focus_block_on_match(b, &needles);
+            if focus_hit {
+                b = focus_block_on_match(b, &rules);
             }
             let h = measure_block_height(&b, body_cols, mono_cols, is_expanded);
             body_h += h + 6.0;
@@ -919,7 +1239,9 @@ impl KirokuDesktop {
         let compact_hdr = pane.w < 680.0;
         let hdr_h = if compact_hdr { 92.0 } else { 68.0 };
         let (hdr, rest_after_hdr) = pane.split_top(hdr_h, 0.0);
-        let (find_bar, rest_after_find) = rest_after_hdr.split_top(40.0, 0.0);
+        let find_err = self.find_rules.error.clone();
+        let find_h = if find_err.is_some() { 60.0 } else { 40.0 };
+        let (find_bar, rest_after_find) = rest_after_hdr.split_top(find_h, 0.0);
         let (body, telemetry_bar) = rest_after_find.split_bottom(56.0, 0.0);
         ui.hairline_h(hdr.x, hdr.right(), hdr.bottom() - 0.5);
 
@@ -974,6 +1296,15 @@ impl KirokuDesktop {
         } else {
             format!("{} turns", sel_session.turn_count)
         };
+        let (t2, tags_r) = if sel_session.tags.is_empty() {
+            (t2, Rect::default())
+        } else {
+            t2.split_left((t2.w * 0.5).min(150.0), 8.0)
+        };
+        let rules = self.sessions_rules.clone();
+        if let Some(tag) = tag_badges(ui, tags_r, &sel_session.tags, 6, &rules, true).clicked {
+            self.toggle_tag_filter(&tag);
+        }
         ui.canvas.draw_text(
             &ev_count_str,
             t2,
@@ -1087,52 +1418,59 @@ impl KirokuDesktop {
         // In-Session Find Bar (searches ALL events in this session via direct SQLite WAL ABI!)
         ui.canvas.fill_rect(find_bar, c.bg_surface);
         ui.hairline_h(find_bar.x, find_bar.right(), find_bar.bottom() - 0.5);
-        let fb_in = find_bar.inset_xy(16.0, 5.0);
-        let has_sq = !self.session_search_query.trim().is_empty();
-        let right_find_w = if has_sq { 248.0 } else { 0.0 };
-        let (sfind_r, sfind_ctrl) = if has_sq && fb_in.w > 340.0 {
-            fb_in.split_right(right_find_w, 8.0)
+        let pal = SearchPalette::new(&ui.theme);
+        let (fb_in, err_r) = find_bar.inset_xy(16.0, 5.0).split_top(30.0, 2.0);
+        if let Some(err) = &find_err {
+            ui.canvas.draw_text(
+                err,
+                err_r,
+                TextStyle::Caption,
+                TextAlign::Left,
+                true,
+                pal.error,
+            );
+        }
+        let has_sq = !self.find_rules.is_empty();
+        // Counter + arrows always stay; the Matches | All switch needs a wider pane.
+        let show_filter = fb_in.w > 400.0;
+        let (sfind_r, sfind_ctrl) = if has_sq {
+            fb_in.split_right(if show_filter { 272.0 } else { 142.0 }, 8.0)
         } else {
             (fb_in, Rect::default())
         };
-        if ui.input.mouse_just_pressed && sfind_r.contains(ui.input.mouse_x, ui.input.mouse_y) {
-            self.session_search_focused = true;
-            self.search_focused = false;
-        }
-        let prev_sq = self.session_search_query.clone();
-        let sfind_clicked = ui.search_box(
+        let resp = search_box(
+            ui,
             sfind_r,
             &mut self.session_search_query,
-            "Find inside this session (Ctrl+F)",
+            &mut self.session_search_cursor,
+            "Find in session · /regex/ · role:user · -not (Ctrl+F)",
             self.session_search_focused,
+            true,
         );
-        if sfind_clicked {
+        if resp.pressed {
             self.session_search_focused = true;
             self.search_focused = false;
-            if self.session_search_query != prev_sq {
-                self.trigger_session_search();
-            }
         } else if ui.input.mouse_just_pressed
-            && !sfind_r.contains(ui.input.mouse_x, ui.input.mouse_y)
-            && !sfind_ctrl.contains(ui.input.mouse_x, ui.input.mouse_y)
+            && !fb_in.contains(ui.input.mouse_x, ui.input.mouse_y)
         {
             self.session_search_focused = false;
+        }
+        if resp.cleared {
+            self.trigger_session_search();
         }
 
         let pad_x = 18.0;
         let card_w = (body.w - pad_x * 2.0 - 10.0).max(160.0);
 
-        if has_sq && sfind_ctrl.w > 10.0 {
-            let (cnt_r, nav_r) = sfind_ctrl.split_left(74.0, 6.0);
-            let active_n = self.active_display_events_len();
-            let cnt_txt = if self.session_search_total == 0 {
-                "0 hits".into()
+        if has_sq {
+            let (cnt_r, nav_r) = sfind_ctrl.split_left(66.0, 8.0);
+            let hits = self.session_search_events.len();
+            let cnt_txt = if find_err.is_some() {
+                "error".to_string()
+            } else if hits == 0 {
+                "0 hits".to_string()
             } else {
-                format!(
-                    "{}/{}",
-                    (self.session_search_idx + 1).min(active_n.max(1)),
-                    self.session_search_total
-                )
+                format!("{}/{}", self.session_search_idx + 1, self.session_search_total)
             };
             ui.canvas.draw_text(
                 &cnt_txt,
@@ -1140,45 +1478,53 @@ impl KirokuDesktop {
                 TextStyle::Mono,
                 TextAlign::Right,
                 true,
-                if self.session_search_total > 0 {
-                    c.accent
+                if find_err.is_some() {
+                    pal.error
+                } else if hits > 0 {
+                    pal.accent_text
                 } else {
-                    c.text_muted
+                    pal.muted
                 },
             );
-            let (arrows_r, filt_r) = nav_r.split_left(58.0, 6.0);
-            let ab = arrows_r.hsplit_equal(2, 3.0);
-            if ui.button(ab[0], "↑", ButtonVariant::Secondary) {
-                self.jump_session_match(-1, card_w);
+            let (arrows_r, filt_r) = nav_r.split_left(68.0, 8.0);
+            let ab = arrows_r.hsplit_equal(2, 4.0);
+            if nav_button(ui, ab[0], "↑", hits > 0) {
+                self.jump_session_match(-1);
             }
-            if ui.button(ab[1], "↓", ButtonVariant::Secondary) {
-                self.jump_session_match(1, card_w);
+            if nav_button(ui, ab[1], "↓", hits > 0) {
+                self.jump_session_match(1);
             }
-            let mf = filt_r.hsplit_equal(2, 2.0);
-            if quiet_tab_chip(ui, mf[0], "Matches", self.session_search_only_matches)
-                && !self.session_search_only_matches
-            {
-                self.session_search_only_matches = true;
-                self.events_scroll = 0.0;
-                self.cached_cards.clear();
-                self.cards_dirty = true;
-            }
-            if quiet_tab_chip(ui, mf[1], "All", !self.session_search_only_matches)
-                && self.session_search_only_matches
-            {
-                self.session_search_only_matches = false;
-                self.events_scroll = 0.0;
-                self.cached_cards.clear();
-                self.cards_dirty = true;
+            if show_filter {
+                let mf = filt_r.hsplit_equal(2, 2.0);
+                if quiet_tab_chip(ui, mf[0], "Matches", self.session_search_only_matches)
+                    && !self.session_search_only_matches
+                {
+                    self.session_search_only_matches = true;
+                    self.events_scroll = 0.0;
+                    self.scroll_to_match = true;
+                    self.cached_cards.clear();
+                    self.cards_dirty = true;
+                }
+                if quiet_tab_chip(ui, mf[1], "All", !self.session_search_only_matches)
+                    && self.session_search_only_matches
+                {
+                    self.session_search_only_matches = false;
+                    self.events_scroll = 0.0;
+                    self.scroll_to_match = true;
+                    self.cached_cards.clear();
+                    self.cards_dirty = true;
+                }
             }
         }
 
         // Virtual Lazy-Loaded Blocks (or matching blocks when In-Session Find is active!)
         let display_len = self.active_display_events_len();
         let using_match_filter = self.using_session_search_filter();
-        let highlight_needles = query_terms(&self.session_search_query);
+        let rules = self.find_rules.clone();
         let hi_bg = c.accent.with_alpha(if ui.theme.is_dark { 0.34 } else { 0.24 });
         self.prepare_card_slots(card_w);
+        self.apply_match_scroll(card_w, body.h);
+        let active_card = self.active_match_card();
 
         const EST_CARD_H: f32 = 108.0;
         let footer_extra = if !using_match_filter && (self.has_more_events || self.loading_more_events) {
@@ -1217,25 +1563,17 @@ impl KirokuDesktop {
 
         // Auto-fetch next 60-event SQLite page when scrolled within 320dp of the bottom (only in All mode)
         if !using_match_filter
-            && self.has_more_events
-            && !self.loading_more_events
-            && !self.events.is_empty()
             && ev_scroll + body.h >= total_h - 320.0
         {
-            if let Some(last_seq) = self.events.last().map(|e| e.seq) {
-                self.loading_more_events = true;
-                let _ = self.worker.tx.send(WorkerCmd::FetchMoreEvents {
-                    hub: self.active_hub_url.clone(),
-                    session_id: self.detail_session_id.clone(),
-                    after_seq: last_seq,
-                });
-            }
+            self.request_more_events();
         }
 
         let mut toggled_expand_idx: Option<(usize, i64)> = None;
         ui.canvas.push_clip(body);
         if display_len == 0 {
-            let empty_msg = if using_match_filter {
+            let empty_msg = if let Some(err) = &find_err {
+                err.clone()
+            } else if using_match_filter {
                 format!("No events in this session match \"{}\"", self.session_search_query.trim())
             } else {
                 "No transcript events recorded".into()
@@ -1265,8 +1603,7 @@ impl KirokuDesktop {
                         let card_hov = card.can_expand
                             && ui.is_hovered(cr)
                             && body.contains(ui.input.mouse_x, ui.input.mouse_y);
-                        let is_active_match =
-                            !highlight_needles.is_empty() && i == self.session_search_idx;
+                        let is_active_match = active_card == Some(i);
 
                         let stripe_col = if is_active_match || card.is_user {
                             c.accent
@@ -1322,7 +1659,7 @@ impl KirokuDesktop {
                             TextAlign::Left,
                             true,
                             hdr_col,
-                            &highlight_needles,
+                            &rules.needles_for(&card.header, &[Field::Role]),
                             hi_bg,
                         );
                         if !card.timestamp.is_empty() {
@@ -1344,7 +1681,7 @@ impl KirokuDesktop {
                                 br,
                                 &pb.block,
                                 card.is_muted,
-                                &highlight_needles,
+                                &rules,
                                 hi_bg,
                             );
                             by += pb.height + 6.0;
@@ -1553,34 +1890,13 @@ impl KirokuDesktop {
         }
         y += 38.0;
 
-        // 1b. Search Box (instant focus on press + clear triggers search immediately)
-        let search_r = Rect::new(list_pane.x + pad, y, inner_w, 30.0);
-        if !any_dropdown
-            && !show_popup
-            && ui.input.mouse_just_pressed
-            && search_r.contains(ui.input.mouse_x, ui.input.mouse_y)
-        {
-            self.search_focused = true;
-            self.session_search_focused = false;
-        }
-        let prev_q = self.search_query.clone();
-        let search_clicked = ui.search_box(
-            search_r,
-            &mut self.search_query,
-            "Search sessions & transcripts (/)",
-            self.search_focused && self.active_tab == 0 && !show_popup,
+        // 1b. Search box with its rule chips and tag completions
+        y += self.render_search_header(
+            ui,
+            (list_pane.x + pad, y, inner_w),
+            "Search sessions · /regex/ · #tag · agent:pi · -not",
+            !any_dropdown && !show_popup,
         );
-        if !any_dropdown && !show_popup && search_clicked {
-            self.search_focused = true;
-            self.session_search_focused = false;
-            if self.search_query != prev_q {
-                self.trigger_search();
-            }
-        } else if ui.input.mouse_just_pressed && !search_r.contains(ui.input.mouse_x, ui.input.mouse_y)
-        {
-            self.search_focused = false;
-        }
-        y += 38.0;
 
         // 1c. Scalable Dropdown Filter Bar (scales cleanly to N agents & N repos — zero horizontal chip overflow!)
         let filter_h = 26.0;
@@ -1868,11 +2184,12 @@ impl KirokuDesktop {
             (list_pane.bottom() - y).max(0.0),
         );
         self.last_sessions_vp_h = list_vp.h;
-        let search_needles = query_terms(&self.search_query);
-        let searching = !search_needles.is_empty();
+        let rules = self.sessions_rules.clone();
+        let searching = rules.has_positive_text();
         let hi_bg = c.accent.with_alpha(if ui.theme.is_dark { 0.34 } else { 0.24 });
         let row_h = if searching { 78.0 } else { 56.0 };
         let row_gap = 3.0;
+        self.sessions_row_pitch = row_h + row_gap;
         let content_h = self.sessions.len() as f32 * (row_h + row_gap) + 16.0;
         let scroll = if any_dropdown || show_popup {
             self.sessions_scroll
@@ -1931,16 +2248,18 @@ impl KirokuDesktop {
                 }
             }
         } else if self.sessions.is_empty() {
+            let pal = SearchPalette::new(&ui.theme);
             ui.canvas.draw_text(
-                "No sessions match filter",
+                rules.error.as_deref().unwrap_or("No sessions match filter"),
                 list_vp.inset_xy(16.0, 24.0),
                 TextStyle::BodySingleLine,
                 TextAlign::Center,
                 false,
-                c.text_muted,
+                if rules.error.is_some() { pal.error } else { pal.muted },
             );
         } else {
             let mut next_opened = None;
+            let mut clicked_tag: Option<String> = None;
             let mut toggle_check_idx: Option<usize> = None;
             let mut start_drag_info: Option<(usize, bool, bool)> = None;
             let mut hovered_row_idx: Option<usize> = None;
@@ -2030,6 +2349,14 @@ impl KirokuDesktop {
                     rr.h - 14.0,
                 );
                 let (top_r, rest_r) = inner.split_top(21.0, 3.0);
+                let max_badges = if wide_main { 4 } else { 1 };
+                let badges_w = badges_width(&s.tags, top_r.w * 0.45, max_badges);
+                let (top_r, badges_r) = top_r.split_right(badges_w, 6.0);
+                let on_list = !any_dropdown && !show_popup && in_list_vp;
+                let badges = tag_badges(ui, badges_r, &s.tags, max_badges, &rules, on_list);
+                if badges.clicked.is_some() {
+                    clicked_tag = badges.clicked;
+                }
                 let (snip_r, bot_r) = if searching {
                     rest_r.split_top(20.0, 3.0)
                 } else {
@@ -2056,7 +2383,7 @@ impl KirokuDesktop {
                     } else {
                         c.text_secondary
                     },
-                    &search_needles,
+                    &rules.needles_for(&title_str, &[Field::Title]),
                     hi_bg,
                 );
 
@@ -2113,7 +2440,7 @@ impl KirokuDesktop {
                         TextAlign::Left,
                         true,
                         c.text_primary,
-                        &search_needles,
+                        &rules.needles_for(&excerpt_txt, &[]),
                         hi_bg,
                     );
                 }
@@ -2140,7 +2467,7 @@ impl KirokuDesktop {
                     parts.push(sanitize_single_line(br, 18));
                 }
                 if let Some(col) = s.collection.as_deref().filter(|v| !v.is_empty()) {
-                    parts.push(format!("#{}", sanitize_single_line(col, 16)));
+                    parts.push(format!("in {}", sanitize_single_line(col, 16)));
                 }
                 if wide_main {
                     if let Some(m) = s.model_primary.as_deref().filter(|v| !v.is_empty()) {
@@ -2156,7 +2483,16 @@ impl KirokuDesktop {
                     TextAlign::Left,
                     true,
                     c.text_muted,
-                    &search_needles,
+                    &rules.needles_for(
+                        &meta_str,
+                        &[
+                            Field::Agent,
+                            Field::Repo,
+                            Field::Branch,
+                            Field::Model,
+                            Field::Collection,
+                        ],
+                    ),
                     hi_bg,
                 );
 
@@ -2186,7 +2522,7 @@ impl KirokuDesktop {
                 );
                 ui.canvas.pop_clip();
 
-                if !any_dropdown && !show_popup && in_list_vp {
+                if on_list && !badges.hovered {
                     // Shift+Press (anywhere on row) OR press directly on checkbox starts Shift+Drag / Checkbox-Drag series pick!
                     if ui.input.mouse_just_pressed {
                         if ui.input.shift_down && rr.contains(ui.input.mouse_x, ui.input.mouse_y) {
@@ -2291,6 +2627,9 @@ impl KirokuDesktop {
                 self.selection_anchor = Some(idx);
                 self.detail_open = true;
                 self.select_session(idx);
+            }
+            if let Some(tag) = clicked_tag {
+                self.toggle_tag_filter(&tag);
             }
         }
         ui.canvas.pop_clip();
@@ -2549,28 +2888,13 @@ impl KirokuDesktop {
         );
         y += 24.0;
 
-        let search_r = Rect::new(left_pane.x + pad, y, inner_w, 30.0);
-        if ui.input.mouse_just_pressed && search_r.contains(ui.input.mouse_x, ui.input.mouse_y) {
-            self.search_focused = true;
-            self.session_search_focused = false;
-        }
-        let prev_q = self.search_query.clone();
-        if ui.search_box(
-            search_r,
-            &mut self.search_query,
-            "Search memories (/)",
-            self.search_focused && self.active_tab == 1,
-        ) {
-            self.search_focused = true;
-            self.session_search_focused = false;
-            if self.search_query != prev_q {
-                self.trigger_search();
-            }
-        } else if ui.input.mouse_just_pressed && !search_r.contains(ui.input.mouse_x, ui.input.mouse_y)
-        {
-            self.search_focused = false;
-        }
-        y += 38.0;
+        y += self.render_search_header(
+            ui,
+            (left_pane.x + pad, y, inner_w),
+            "Search memories · /regex/ · #tag · -not",
+            true,
+        );
+        let rules = self.memories_rules.clone();
         ui.hairline_h(left_pane.x, left_pane.right(), y - 1.0);
 
         let list_vp = Rect::new(
@@ -2591,16 +2915,18 @@ impl KirokuDesktop {
 
         ui.canvas.push_clip(list_vp);
         if self.memories.is_empty() {
+            let pal = SearchPalette::new(&ui.theme);
             ui.canvas.draw_text(
-                "No memories found",
+                rules.error.as_deref().unwrap_or("No memories found"),
                 list_vp.inset_xy(16.0, 24.0),
                 TextStyle::BodySingleLine,
                 TextAlign::Center,
                 false,
-                c.text_muted,
+                if rules.error.is_some() { pal.error } else { pal.muted },
             );
         } else {
             let mut next_mem = None;
+            let mut clicked_tag: Option<String> = None;
             for (i, m) in self.memories.iter().enumerate() {
                 let ry = list_vp.y + 6.0 + (i as f32) * (row_h + 2.0) - scroll;
                 if ry + row_h < list_vp.y || ry > list_vp.bottom() {
@@ -2650,16 +2976,26 @@ impl KirokuDesktop {
                     ),
                     None => format!("{} · {}", m.scope, format_relative_time(m.updated_at)),
                 };
+                let badges_w = badges_width(&m.tags, t2.w * 0.5, 2);
+                let (t2, badges_r) = t2.split_right(badges_w, 6.0);
+                let on_list = list_vp.contains(ui.input.mouse_x, ui.input.mouse_y);
+                let badges = tag_badges(ui, badges_r, &m.tags, 2, &rules, on_list);
+                if badges.clicked.is_some() {
+                    clicked_tag = badges.clicked;
+                }
                 ui.canvas
                     .draw_text(&sub, t2, TextStyle::Caption, TextAlign::Left, true, c.text_muted);
                 ui.canvas.pop_clip();
 
-                if ui.clicked(rr) && list_vp.contains(ui.input.mouse_x, ui.input.mouse_y) {
+                if ui.clicked(rr) && on_list && !badges.hovered {
                     next_mem = Some(i);
                 }
             }
             if let Some(idx) = next_mem {
                 self.select_memory(idx);
+            }
+            if let Some(tag) = clicked_tag {
+                self.toggle_tag_filter(&tag);
             }
         }
         ui.canvas.pop_clip();
@@ -2699,6 +3035,11 @@ impl KirokuDesktop {
                     format_relative_time(m.updated_at)
                 ),
             };
+            let badges_w = badges_width(&m.tags, ms.w * 0.5, 6);
+            let (ms, badges_r) = ms.split_right(badges_w, 8.0);
+            if let Some(tag) = tag_badges(ui, badges_r, &m.tags, 6, &rules, true).clicked {
+                self.toggle_tag_filter(&tag);
+            }
             ui.canvas.draw_text(
                 &mem_sub,
                 ms,
@@ -2778,7 +3119,6 @@ impl KirokuDesktop {
                 &mut self.memory_body_scroll,
                 body_h,
             );
-            let mem_needles = query_terms(&self.search_query);
             let mem_hi_bg = c.accent.with_alpha(if ui.theme.is_dark { 0.34 } else { 0.24 });
             ui.canvas.push_clip(rbody);
             let mut my = rbody.y + 18.0 - mscroll;
@@ -2788,7 +3128,7 @@ impl KirokuDesktop {
                     Rect::new(rbody.x + 22.0, my, content_w, *h),
                     b,
                     false,
-                    &mem_needles,
+                    &rules,
                     mem_hi_bg,
                 );
                 my += *h + 8.0;
@@ -2976,7 +3316,7 @@ impl KirokuDesktop {
         let c = ui.theme.colors;
         let vp = Rect::new(area.x, area.y + slide_y, area.w, (area.h - slide_y).max(0.0));
         let peers = self.peers.clone();
-        let content_h = 260.0 + peers.len() as f32 * 68.0 + 96.0;
+        let content_h = 260.0 + peers.len() as f32 * 68.0 + 96.0 + 132.0;
         let scroll = ui.apply_scroll(
             anim_id("cluster_scroll"),
             vp,
@@ -3150,6 +3490,87 @@ impl KirokuDesktop {
                 self.status_is_err = false;
             }
         }
+        y += 98.0;
+
+        ui.pane_label(
+            Rect::new(inner.x, y, inner.w, 18.0),
+            "APP UPDATES (kuro-update · minisign verified)",
+        );
+        y += 24.0;
+        let upd_r = Rect::new(inner.x, y, inner.w, 72.0);
+        ui.canvas.fill_rounded_rect(upd_r, ui.theme.radius.md, c.bg_surface);
+        ui.canvas
+            .stroke_rounded_rect(upd_r, ui.theme.radius.md, 1.0, c.border);
+        let upd_in = upd_r.inset_xy(16.0, 12.0);
+        let (u_left, u_right) = upd_in.split_right(390.0, 12.0);
+        let (u_t1, u_t2) = u_left.split_top(22.0, 4.0);
+        let kind_lbl = updater::install_kind_label(self.updater.install_kind());
+        let key_lbl = if updater::is_configured() {
+            "minisign key embedded"
+        } else {
+            "no release key"
+        };
+        ui.canvas.draw_text(
+            &format!("Kiroku v{}  ·  {}  ·  {}", env!("CARGO_PKG_VERSION"), kind_lbl, key_lbl),
+            u_t1,
+            TextStyle::BodyStrong,
+            TextAlign::Left,
+            true,
+            c.text_primary,
+        );
+        let status_fg = if self.updater.is_error {
+            searchbox::ensure_contrast(c.danger, &[c.bg_surface], 4.5)
+        } else {
+            searchbox::ensure_contrast(c.text_secondary, &[c.bg_surface], 4.5)
+        };
+        ui.canvas.draw_text(
+            &self.updater.status,
+            u_t2,
+            TextStyle::Mono,
+            TextAlign::Left,
+            true,
+            status_fg,
+        );
+        let u_btns = Rect::new(u_right.x, u_right.y + 8.0, u_right.w, 30.0).hsplit_equal(3, 8.0);
+        let check_lbl = if self.updater.checking {
+            "Checking…"
+        } else {
+            "Check for Updates"
+        };
+        if ui.button(u_btns[0], check_lbl, ButtonVariant::Secondary) {
+            self.updater.check_async();
+        }
+        let has_update = self.updater.available.is_some();
+        let install_lbl = if self.updater.installing {
+            "Installing…"
+        } else if has_update {
+            "Install Update"
+        } else {
+            "Up to Date"
+        };
+        if ui.button(
+            u_btns[1],
+            install_lbl,
+            if has_update {
+                ButtonVariant::Primary
+            } else {
+                ButtonVariant::Ghost
+            },
+        ) && has_update
+        {
+            self.updater.install_async();
+        }
+        let auto_lbl = if self.updater.auto_enabled {
+            "Auto-Update: On"
+        } else {
+            "Auto-Update: Off"
+        };
+        if ui.button(u_btns[2], auto_lbl, ButtonVariant::Secondary) {
+            self.updater.toggle_auto();
+        }
+        if self.updater.checking || self.updater.installing {
+            *ui.needs_anim_frame = true;
+        }
         ui.canvas.pop_clip();
     }
 }
@@ -3231,25 +3652,15 @@ fn quiet_dropdown_trigger(
     ui.clicked(r)
 }
 
-fn focus_block_on_match(block: RenderBlock, needles: &[String]) -> RenderBlock {
-    let lowers: Vec<String> = needles
-        .iter()
-        .map(|n| n.trim().to_lowercase())
-        .filter(|n| !n.is_empty())
-        .collect();
-    if lowers.is_empty() {
-        return block;
-    }
+fn focus_block_on_match(block: RenderBlock, rules: &ParsedQuery) -> RenderBlock {
     match block {
         RenderBlock::CodeBox { label, text } => {
             let lines: Vec<&str> = text.lines().collect();
             if lines.len() <= 7 {
                 return RenderBlock::CodeBox { label, text };
             }
-            if let Some(hit_idx) = lines.iter().position(|line| {
-                let low = line.to_lowercase();
-                lowers.iter().any(|n| low.contains(n))
-            }) {
+            if let Some(hit) = rules.first_match(&text) {
+                let hit_idx = text[..hit.start].matches('\n').count().min(lines.len() - 1);
                 if hit_idx >= 5 {
                     let start = hit_idx.saturating_sub(2);
                     let end = (start + 8).min(lines.len());
@@ -3270,11 +3681,10 @@ fn focus_block_on_match(block: RenderBlock, needles: &[String]) -> RenderBlock {
             if text.len() <= 260 {
                 return RenderBlock::Paragraph(text);
             }
-            let low = text.to_lowercase();
-            if let Some(byte_pos) = lowers.iter().filter_map(|n| low.find(n)).min() {
+            if let Some(byte_pos) = rules.first_match(&text).map(|m| m.start) {
                 if byte_pos > 160 {
                     // Find safe UTF-8 char boundary ~80 chars before match
-                    let char_idx = text[..byte_pos.min(text.len())].chars().count();
+                    let char_idx = text[..byte_pos].chars().count();
                     let start_ch = char_idx.saturating_sub(60);
                     let excerpt: String = text.chars().skip(start_ch).take(320).collect();
                     return RenderBlock::Paragraph(format!("…{}", excerpt.trim_start()));
@@ -3326,7 +3736,7 @@ fn paint_block(
     r: Rect,
     block: &RenderBlock,
     muted_card: bool,
-    needles: &[String],
+    rules: &ParsedQuery,
     hi_bg: Color,
 ) {
     let c = ui.theme.colors;
@@ -3345,7 +3755,7 @@ fn paint_block(
                 TextAlign::Left,
                 false,
                 c.text_primary,
-                needles,
+                &rules.needles_for(s, &[]),
                 hi_bg,
             );
         }
@@ -3357,7 +3767,7 @@ fn paint_block(
                 TextAlign::Left,
                 false,
                 body_fg,
-                needles,
+                &rules.needles_for(s, &[]),
                 hi_bg,
             );
         }
@@ -3373,7 +3783,7 @@ fn paint_block(
                 TextAlign::Left,
                 false,
                 body_fg,
-                needles,
+                &rules.needles_for(s, &[]),
                 hi_bg,
             );
         }
@@ -3390,6 +3800,7 @@ fn paint_block(
             }
             // Render line-by-line in crisp Mono with exact glyph highlighting!
             let mono_cols = (inner.w / 7.05).max(20.0) as usize;
+            let needles = rules.needles_for(text, &[]);
             let mut ly = inner.y;
             for line in wrap_mono_lines(text, mono_cols) {
                 if ly + 15.0 > inner.bottom() + 2.0 {
@@ -3402,7 +3813,7 @@ fn paint_block(
                     TextAlign::Left,
                     false,
                     c.text_primary,
-                    needles,
+                    &needles,
                     hi_bg,
                 );
                 ly += 15.8;
@@ -3417,7 +3828,7 @@ fn paint_block(
                 TextAlign::Left,
                 false,
                 c.text_muted,
-                needles,
+                &rules.needles_for(key, &[]),
                 hi_bg,
             );
             ui.canvas.draw_text_highlighted(
@@ -3427,7 +3838,7 @@ fn paint_block(
                 TextAlign::Left,
                 false,
                 body_fg,
-                needles,
+                &rules.needles_for(value, &[]),
                 hi_bg,
             );
         }
@@ -3439,7 +3850,7 @@ fn paint_block(
                 TextAlign::Left,
                 true,
                 c.text_muted,
-                needles,
+                &rules.needles_for(s, &[]),
                 hi_bg,
             );
         }
@@ -3515,23 +3926,30 @@ impl KuroApp for KirokuDesktop {
     }
 
     fn on_key_down(&mut self, vk: u32, ctrl: bool) {
+        // A search box that is no longer on screen must not swallow keys.
+        self.session_search_focused &= self.active_tab == 0 && self.detail_open;
+        self.search_focused &= self.active_tab <= 1;
         if ctrl {
             match vk {
                 0x31 => {
                     self.active_tab = 0;
                     self.search_focused = false;
+                    self.session_search_focused = false;
                 }
                 0x32 => {
                     self.active_tab = 1;
                     self.search_focused = false;
+                    self.session_search_focused = false;
                 }
                 0x33 => {
                     self.active_tab = 2;
                     self.search_focused = false;
+                    self.session_search_focused = false;
                 }
                 0x34 => {
                     self.active_tab = 3;
                     self.search_focused = false;
+                    self.session_search_focused = false;
                 }
                 0x42 => self.nav_expanded = !self.nav_expanded,
                 0x46 => {
@@ -3547,27 +3965,18 @@ impl KuroApp for KirokuDesktop {
                         self.session_search_focused = false;
                     }
                 }
-                0x55 if self.session_search_focused => {
-                    self.session_search_query.clear();
-                    self.trigger_session_search();
+                0x55 if self.session_search_focused || self.search_focused => {
+                    // Ctrl+U clears the focused search
+                    self.edit_focused_query(|q, c| {
+                        q.clear();
+                        *c = 0;
+                    });
                 }
-                0x55 if self.search_focused => {
-                    // Ctrl+U clears search
-                    self.search_query.clear();
-                    self.trigger_search();
-                }
-                0x56 if self.session_search_focused => {
+                0x56 if self.session_search_focused || self.search_focused => {
+                    // Ctrl+V pastes at the cursor
                     if let Some(clip) = read_from_clipboard() {
-                        self.session_search_query
-                            .push_str(&sanitize_single_line(&clip, 80));
-                        self.trigger_session_search();
-                    }
-                }
-                0x56 if self.search_focused => {
-                    // Ctrl+V pastes from clipboard
-                    if let Some(clip) = read_from_clipboard() {
-                        self.search_query.push_str(&sanitize_single_line(&clip, 80));
-                        self.trigger_search();
+                        let clip: String = clip.trim().chars().take(500).collect();
+                        self.edit_focused_query(|q, c| search::insert_text(q, c, &clip));
                     }
                 }
                 0x52 => self.trigger_refresh(),
@@ -3590,17 +3999,29 @@ impl KuroApp for KirokuDesktop {
             return;
         }
 
+        if self.session_search_focused || self.search_focused {
+            match vk {
+                0x08 => {
+                    return self.edit_focused_query(|q, c| {
+                        search::backspace(q, c);
+                    })
+                }
+                0x2E => {
+                    return self.edit_focused_query(|q, c| {
+                        search::delete_forward(q, c);
+                    })
+                }
+                0x25 => return self.edit_focused_query(|q, c| search::move_cursor(q, c, -1)),
+                0x27 => return self.edit_focused_query(|q, c| search::move_cursor(q, c, 1)),
+                _ => {}
+            }
+        }
+
         if self.session_search_focused {
             match vk {
                 0x1B => self.session_search_focused = false,
-                0x08 => {
-                    self.session_search_query.pop();
-                    self.trigger_session_search();
-                }
-                0x0D => {
-                    let w = self.cached_card_width.max(400.0);
-                    self.jump_session_match(1, w);
-                }
+                0x26 => self.jump_session_match(-1),
+                0x28 | 0x0D => self.jump_session_match(1),
                 _ => {}
             }
             return;
@@ -3617,15 +4038,37 @@ impl KuroApp for KirokuDesktop {
         }
 
         if self.search_focused {
+            if let Some((input, items)) = self.tag_suggestions().filter(|(_, i)| !i.is_empty()) {
+                let active = self.tag_suggest_idx.min(items.len() - 1);
+                match vk {
+                    0x26 => {
+                        self.tag_suggest_idx = (active + items.len() - 1) % items.len();
+                        return;
+                    }
+                    0x28 => {
+                        self.tag_suggest_idx = (active + 1) % items.len();
+                        return;
+                    }
+                    0x09 | 0x0D => {
+                        self.accept_tag_suggestion(&input, &items[active].0);
+                        return;
+                    }
+                    _ => {}
+                }
+            }
             match vk {
                 0x1B => self.search_focused = false,
-                0x08 => {
-                    self.search_query.pop();
-                    self.trigger_search();
+                0x26 | 0x28 => {
+                    self.move_list_selection(vk == 0x28);
+                    self.search_navigated = true;
                 }
                 0x0D => {
+                    // Results are already live; Enter opens the row picked with the arrows.
                     self.search_focused = false;
-                    self.trigger_search();
+                    if self.search_navigated && self.active_tab == 0 && !self.sessions.is_empty() {
+                        self.detail_open = true;
+                        self.select_session(self.selected_session);
+                    }
                 }
                 _ => {}
             }
@@ -3637,20 +4080,8 @@ impl KuroApp for KirokuDesktop {
             0x32 => self.active_tab = 1,
             0x33 => self.active_tab = 2,
             0x34 => self.active_tab = 3,
-            0x28 | 0x4A => {
-                if self.active_tab == 0 && self.selected_session + 1 < self.sessions.len() {
-                    self.select_session(self.selected_session + 1);
-                } else if self.active_tab == 1 && self.selected_memory + 1 < self.memories.len() {
-                    self.select_memory(self.selected_memory + 1);
-                }
-            }
-            0x26 | 0x4B => {
-                if self.active_tab == 0 && self.selected_session > 0 {
-                    self.select_session(self.selected_session - 1);
-                } else if self.active_tab == 1 && self.selected_memory > 0 {
-                    self.select_memory(self.selected_memory - 1);
-                }
-            }
+            0x28 | 0x4A => self.move_list_selection(true),
+            0x26 | 0x4B => self.move_list_selection(false),
             0x0D if self.active_tab == 0 && !self.sessions.is_empty() => {
                 self.detail_open = true;
                 self.select_session(self.selected_session);
@@ -3696,15 +4127,10 @@ impl KuroApp for KirokuDesktop {
     }
 
     fn on_char(&mut self, ch: char) {
-        if self.session_search_focused {
+        if self.session_search_focused || self.search_focused {
             if !ch.is_control() {
-                self.session_search_query.push(ch);
-                self.trigger_session_search();
-            }
-        } else if self.search_focused {
-            if !ch.is_control() {
-                self.search_query.push(ch);
-                self.trigger_search();
+                let text = ch.to_string();
+                self.edit_focused_query(|q, c| search::insert_text(q, c, &text));
             }
         } else if ch == '/' {
             if self.active_tab == 0 && self.detail_open {
@@ -3720,6 +4146,7 @@ impl KuroApp for KirokuDesktop {
 
     fn render(&mut self, ui: &mut Ui<'_>, info: &FrameInfo) {
         self.drain_worker();
+        self.sync_rules();
         if self.pending_fetches > 0 {
             *ui.needs_anim_frame = true;
         }
@@ -3991,6 +4418,26 @@ fn run_offscreen_audit(out_dir: &str) -> Result<(), String> {
     app.theme_preset = ThemePreset::ZedDark;
     snap_sized(&mut app, &mut anims, "11-zed-dark.png", 1440, 900, 1.25)?;
 
+    // 12. Search rules: chips + cursor inside the text, half-screen
+    app.search_query = "kuro* /wcag|contrast/ -#wip agent:claude".into();
+    app.search_cursor = 5;
+    app.search_focused = true;
+    app.load_sync_for_offscreen("");
+    snap_sized(&mut app, &mut anims, "12-search-rules.png", 804, 984, 1.25)?;
+
+    // 13. Tag completions and badges
+    app.search_query = "#".into();
+    app.search_cursor = 1;
+    app.load_sync_for_offscreen("");
+    snap_sized(&mut app, &mut anims, "13-tag-suggestions.png", 804, 984, 1.25)?;
+
+    // 14. Invalid regex, light theme
+    app.theme_preset = ThemePreset::Win10FluentLight;
+    app.search_query = "/(unclosed/".into();
+    app.search_cursor = 11;
+    app.load_sync_for_offscreen("");
+    snap_sized(&mut app, &mut anims, "14-invalid-regex.png", 804, 984, 1.25)?;
+
     Ok(())
 }
 
@@ -4192,5 +4639,175 @@ fn main() {
     if let Err(e) = run(KirokuDesktop::new(true)) {
         eprintln!("kiroku-app error: {e}");
         std::process::exit(1);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::mpsc::{channel, Receiver, Sender};
+
+    const UP: u32 = 0x26;
+    const DOWN: u32 = 0x28;
+    const LEFT: u32 = 0x25;
+    const ENTER: u32 = 0x0D;
+    const TAB: u32 = 0x09;
+
+    /// App wired to plain channels, so no test touches the real database.
+    fn app() -> (KirokuDesktop, Receiver<WorkerCmd>, Sender<WorkerEvent>) {
+        let (tx, cmds) = channel();
+        let (events, rx) = channel();
+        let app = KirokuDesktop::with_worker(HubWorker { tx, rx }, LOCAL_ABI_URI.into(), false);
+        (app, cmds, events)
+    }
+
+    fn session(id: &str, tags: &[&str]) -> SessionItem {
+        serde_json::from_value(serde_json::json!({ "session_id": id, "tags": tags })).unwrap()
+    }
+
+    fn event(seq: i64, text: &str) -> EventItem {
+        serde_json::from_value(serde_json::json!({
+            "seq": seq, "event_type": "user", "content_text": text
+        }))
+        .unwrap()
+    }
+
+    fn type_text(app: &mut KirokuDesktop, text: &str) {
+        text.chars().for_each(|c| app.on_char(c));
+    }
+
+    fn draw(app: &mut KirokuDesktop) {
+        let canvas = Canvas::new(1.0);
+        render_one_frame(app, &canvas, &mut HashMap::new(), 804, 600, 1.0);
+    }
+
+    #[test]
+    fn keys_edit_at_the_cursor_in_both_boxes() {
+        for in_session in [false, true] {
+            let (mut app, _cmds, _ev) = app();
+            app.detail_open = in_session;
+            app.session_search_focused = in_session;
+            app.search_focused = !in_session;
+            type_text(&mut app, "held");
+            app.on_key_down(LEFT, false);
+            type_text(&mut app, "lo wor");
+            app.on_key_down(0x08, false);
+            app.on_key_down(0x2E, false);
+            let (q, c) = if in_session {
+                (&app.session_search_query, app.session_search_cursor)
+            } else {
+                (&app.search_query, app.search_cursor)
+            };
+            assert_eq!((q.as_str(), c), ("hello wo", 8));
+            app.on_key_down(0x55, true);
+            assert_eq!(app.search_cursor + app.session_search_cursor, 0);
+        }
+    }
+
+    #[test]
+    fn arrows_move_the_list_while_searching_and_enter_opens_the_pick() {
+        let (mut app, _cmds, _ev) = app();
+        app.sessions = vec![session("a", &[]), session("b", &[]), session("c", &[])];
+        app.search_focused = true;
+        app.on_key_down(DOWN, false);
+        app.on_key_down(DOWN, false);
+        app.on_key_down(DOWN, false);
+        app.on_key_down(UP, false);
+        assert_eq!(app.selected_session, 1);
+        assert!(app.search_focused);
+        app.on_key_down(ENTER, false);
+        assert!(app.detail_open);
+        assert_eq!(app.detail_session_id, "b");
+    }
+
+    #[test]
+    fn tag_suggestions_take_arrows_and_tab_before_the_list() {
+        let (mut app, _cmds, _ev) = app();
+        app.sessions = vec![session("a", &[]), session("b", &[])];
+        app.facets.tags = vec![("ui".into(), 3), ("urgent".into(), 1)];
+        app.search_focused = true;
+        type_text(&mut app, "#u");
+        app.on_key_down(DOWN, false);
+        assert_eq!((app.tag_suggest_idx, app.selected_session), (1, 0));
+        app.on_key_down(TAB, false);
+        assert_eq!(app.search_query, "#urgent ");
+        assert!(app.tag_suggestions().is_none());
+        assert!(app.sessions_rules.has_tag("urgent"));
+        app.toggle_tag_filter("urgent");
+        assert_eq!(app.search_query, "");
+        assert!(app.sessions_rules.is_empty());
+    }
+
+    #[test]
+    fn match_navigation_visits_only_matches_in_both_modes() {
+        for only_matches in [true, false] {
+            let (mut app, _cmds, ev) = app();
+            app.sessions = vec![session("s", &[])];
+            app.detail_session_id = "s".into();
+            app.detail_open = true;
+            app.session_search_focused = true;
+            app.events = (0..40).map(|i| event(i, &format!("event {i}"))).collect();
+            app.total_session_events = 40;
+            type_text(&mut app, "hit");
+            app.session_search_only_matches = only_matches;
+            ev.send(WorkerEvent::SessionSearchLoaded {
+                session_id: "s".into(),
+                query: "hit".into(),
+                events: [5, 17, 30].map(|i| event(i, "hit")).to_vec(),
+                total_matches: 3,
+                latency_us: 0,
+            })
+            .unwrap();
+            draw(&mut app);
+
+            let mut seen = Vec::new();
+            for key in [DOWN, DOWN, ENTER, UP] {
+                app.on_key_down(key, false);
+                draw(&mut app);
+                let card = app.active_match_card().unwrap();
+                seen.push(app.active_display_event(card).unwrap().seq);
+                if !only_matches {
+                    let above: f32 = app.cached_cards[..card]
+                        .iter()
+                        .map(|c| c.as_ref().unwrap().total_height + 10.0)
+                        .sum();
+                    assert!((app.events_scroll - above).abs() < 1.0, "card {card}");
+                }
+            }
+            assert_eq!(seen, [17, 30, 5, 30], "only_matches={only_matches}");
+        }
+    }
+
+    #[test]
+    fn a_match_beyond_the_loaded_page_fetches_until_it_is_reachable() {
+        let (mut app, cmds, ev) = app();
+        app.sessions = vec![session("s", &[])];
+        app.detail_session_id = "s".into();
+        app.detail_open = true;
+        app.events = vec![event(0, "x")];
+        app.has_more_events = true;
+        app.session_search_query = "hit".into();
+        app.sync_rules();
+        app.session_search_only_matches = false;
+        app.session_search_events = vec![event(0, "hit"), event(1, "hit")];
+        app.session_search_total = 2;
+        app.jump_session_match(1);
+        draw(&mut app);
+        assert!(app.scroll_to_match);
+        assert!(cmds
+            .try_iter()
+            .any(|c| matches!(c, WorkerCmd::FetchMoreEvents { after_seq: 0, .. })));
+        ev.send(WorkerEvent::DetailLoaded {
+            session_id: "s".into(),
+            events: vec![event(1, "hit")],
+            total_events: 2,
+            append: true,
+            has_more: false,
+            latency_us: 0,
+        })
+        .unwrap();
+        draw(&mut app);
+        assert!(!app.scroll_to_match);
+        assert_eq!(app.active_match_card(), Some(1));
     }
 }

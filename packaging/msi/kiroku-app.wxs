@@ -1,0 +1,60 @@
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs">
+  <Package
+      Name="Kiroku"
+      Manufacturer="sh1neiNouzen86"
+      Version="$(var.ProductVersion)"
+      UpgradeCode="C8F4B2A1-6E3D-4A92-9B17-2D5E8F1A4C09"
+      Scope="perUser"
+      Compressed="yes">
+
+    <MajorUpgrade AllowSameVersionUpgrades="yes" DowngradeErrorMessage="A newer version of Kiroku is already installed." />
+    <MediaTemplate EmbedCab="yes" />
+
+    <Icon Id="KirokuIcon.ico" SourceFile="$(var.AssetsDir)\kiroku-app.ico" />
+    <Property Id="ARPPRODUCTICON" Value="KirokuIcon.ico" />
+    <Property Id="ARPHELPLINK" Value="https://github.com/sh1neiNouzen86/kiroku-app" />
+
+    <!-- Must match kuro_update::App::msi_dir ("Kiroku") relative to %LOCALAPPDATA% -->
+    <StandardDirectory Id="LocalAppDataFolder">
+      <Directory Id="INSTALLFOLDER" Name="Kiroku" />
+    </StandardDirectory>
+
+    <StandardDirectory Id="ProgramMenuFolder">
+      <Directory Id="ApplicationProgramsFolder" Name="Kiroku" />
+    </StandardDirectory>
+
+    <ComponentGroup Id="ProductComponents" Directory="INSTALLFOLDER">
+      <Component Id="MainExecutable" Guid="5E1D9C3B-7A4F-4E82-B6C1-9D2F4A6E8B10">
+        <File Id="KirokuExe" Source="$(var.BinDir)\kiroku-app.exe" KeyPath="yes" />
+      </Component>
+      <Component Id="LicenseFile" Guid="9A2E4F6C-1B3D-4A5E-8C7F-0B1D2E3F4A21">
+        <File Id="LicenseTxt" Source="$(var.RepoRoot)\LICENSE" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <ComponentGroup Id="Shortcuts" Directory="ApplicationProgramsFolder">
+      <Component Id="StartMenuShortcut" Guid="4B7E2A9D-3C5F-4816-A9D2-6E1F8C3B5A32">
+        <Shortcut
+            Id="KirokuStartShortcut"
+            Name="Kiroku"
+            Description="Local and clustered AI agent session chronicle"
+            Target="[INSTALLFOLDER]kiroku-app.exe"
+            WorkingDirectory="INSTALLFOLDER"
+            Icon="KirokuIcon.ico" />
+        <RemoveFolder Id="RemoveStartMenuFolder" On="uninstall" />
+        <RegistryValue
+            Root="HKCU"
+            Key="Software\Kiroku"
+            Name="Installed"
+            Type="integer"
+            Value="1"
+            KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+
+    <Feature Id="MainFeature" Title="Kiroku Desktop App" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+      <ComponentGroupRef Id="Shortcuts" />
+    </Feature>
+  </Package>
+</Wix>
