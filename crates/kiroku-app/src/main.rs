@@ -4201,6 +4201,7 @@ impl KuroApp for KirokuDesktop {
 // (Zero workspace hijacking, zero wtype, exact real Canvas rendering!)
 // =========================================================================
 
+#[cfg(target_os = "linux")]
 fn render_one_frame(
     app: &mut KirokuDesktop,
     canvas: &Canvas,
@@ -4261,6 +4262,7 @@ fn render_one_frame(
     rgb
 }
 
+#[cfg(target_os = "linux")]
 fn write_rgb_png(path: &Path, px_w: u32, px_h: u32, rgb: &[u8]) -> Result<(), String> {
     let mut child = Command::new("ffmpeg")
         .args([
@@ -4294,6 +4296,7 @@ fn write_rgb_png(path: &Path, px_w: u32, px_h: u32, rgb: &[u8]) -> Result<(), St
     Ok(())
 }
 
+#[cfg(target_os = "linux")]
 fn run_offscreen_audit(out_dir: &str) -> Result<(), String> {
     std::fs::create_dir_all(out_dir).map_err(|e| e.to_string())?;
     let mut app = KirokuDesktop::new(false);
@@ -4441,6 +4444,12 @@ fn run_offscreen_audit(out_dir: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn run_offscreen_audit(_out_dir: &str) -> Result<(), String> {
+    Err("--render-audit is only supported on the Linux software canvas backend".into())
+}
+
+#[cfg(target_os = "linux")]
 fn run_showcase_recorder(out_mp4: &str) -> Result<(), String> {
     if let Some(parent) = Path::new(out_mp4).parent() {
         let _ = std::fs::create_dir_all(parent);
@@ -4619,6 +4628,11 @@ fn run_showcase_recorder(out_mp4: &str) -> Result<(), String> {
     Ok(())
 }
 
+#[cfg(not(target_os = "linux"))]
+fn run_showcase_recorder(_out_mp4: &str) -> Result<(), String> {
+    Err("--record-showcase is only supported on the Linux software canvas backend".into())
+}
+
 fn main() {
     let args: Vec<String> = std::env::args().collect();
     if args.len() >= 3 && args[1] == "--render-audit" {
@@ -4676,6 +4690,7 @@ mod tests {
         text.chars().for_each(|c| app.on_char(c));
     }
 
+    #[cfg(target_os = "linux")]
     fn draw(app: &mut KirokuDesktop) {
         let canvas = Canvas::new(1.0);
         render_one_frame(app, &canvas, &mut HashMap::new(), 804, 600, 1.0);
@@ -4738,6 +4753,7 @@ mod tests {
         assert!(app.sessions_rules.is_empty());
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn match_navigation_visits_only_matches_in_both_modes() {
         for only_matches in [true, false] {
@@ -4778,6 +4794,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn a_match_beyond_the_loaded_page_fetches_until_it_is_reachable() {
         let (mut app, cmds, ev) = app();

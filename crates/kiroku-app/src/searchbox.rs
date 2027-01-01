@@ -5,8 +5,12 @@
 
 use crate::client::truncate_chars;
 use kiroku_search::{byte_index, Chip, ChipKind, ParsedQuery};
-use kuro_ui::{Canvas, Color, IconKind, Rect, TextAlign, TextStyle, Theme, Ui};
+use kuro_ui::{Color, IconKind, Rect, TextAlign, TextStyle, Theme, Ui};
+#[cfg(target_os = "linux")]
+use kuro_ui::Canvas;
+#[cfg(target_os = "linux")]
 use std::cell::RefCell;
+#[cfg(target_os = "linux")]
 use std::collections::HashMap;
 
 /// Slightly above the WCAG AA limits (4.5 text, 3.0 UI parts) to absorb 8-bit rounding.
@@ -97,14 +101,17 @@ impl SearchPalette {
 
 const RULER_W: f32 = 1600.0;
 const RULER_H: f32 = 20.0;
+#[cfg(target_os = "linux")]
 const RULER_SCALE: f32 = 3.0;
 
+#[cfg(target_os = "linux")]
 struct Ruler {
     canvas: Canvas,
     pixels: Vec<u32>,
     cache: HashMap<(String, String), Option<f32>>,
 }
 
+#[cfg(target_os = "linux")]
 impl Ruler {
     fn new() -> Self {
         let (w, h) = (
@@ -149,11 +156,13 @@ impl Ruler {
     }
 }
 
+#[cfg(target_os = "linux")]
 thread_local! {
     static RULER: RefCell<Option<Ruler>> = const { RefCell::new(None) };
 }
 
 /// Shaped width of single-line `text` in DIPs; infinite when wider than any search box.
+#[cfg(target_os = "linux")]
 pub fn text_width(text: &str, style: TextStyle) -> f32 {
     if text.is_empty() {
         return 0.0;
@@ -174,6 +183,39 @@ pub fn text_width(text: &str, style: TextStyle) -> f32 {
         ruler.cache.insert(key, w);
         w.unwrap_or(f32::INFINITY)
     })
+}
+
+/// Estimated width of single-line `text` in DIPs on platforms without a software offscreen canvas.
+#[cfg(not(target_os = "linux"))]
+pub fn text_width(text: &str, style: TextStyle) -> f32 {
+    if text.is_empty() {
+        return 0.0;
+    }
+    let scale = match style {
+        TextStyle::Caption => 0.88,
+        TextStyle::Mono => 1.0,
+        _ => 1.0,
+    };
+    let mut width = 0.0f32;
+    for ch in text.chars() {
+        let adv = if matches!(style, TextStyle::Mono) {
+            7.4
+        } else {
+            match ch {
+                'i' | 'l' | '!' | '|' | '.' | ',' | ':' | ';' | '\'' | '`' => 3.5,
+                ' ' | 'f' | 'j' | 'r' | 't' | '-' | '(' | ')' | '[' | ']' => 4.4,
+                'm' | 'w' | 'M' | 'W' => 10.6,
+                'A'..='Z' => 8.2,
+                c if c.is_ascii() => 7.2,
+                _ => 10.0,
+            }
+        };
+        width += adv * scale;
+        if width > RULER_W - 16.0 {
+            return f32::INFINITY;
+        }
+    }
+    width
 }
 
 /// Smallest index in `lo..=hi` for which the monotone predicate holds (`hi` if none does).
