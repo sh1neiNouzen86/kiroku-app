@@ -5,9 +5,10 @@ mod updater;
 
 use blocks::{parse_event, ParsedEvent, RenderBlock};
 use client::{
-    format_compact_int, format_hms, format_latency_us, format_micros_usd, format_relative_time,
-    load_local_snapshot_sync, local_cluster_name, read_from_clipboard,
-    sanitize_single_line, search_local_session_events_sync, truncate_chars, web_ui_url,
+    active_session_ids, format_compact_int, format_hms, format_latency_us, format_micros_usd,
+    format_relative_time, is_protected_session, is_session_protected, load_local_snapshot_sync,
+    local_cluster_name, read_from_clipboard, sanitize_single_line,
+    search_local_session_events_sync, truncate_chars, web_ui_url,
     BurnSummary, EventItem, HubWorker, MemoryItem, PeerItem, PricingInfo, ScopeFacets, SessionItem,
     WorkerCmd, WorkerEvent, LOCAL_ABI_URI,
 };
@@ -569,6 +570,90 @@ impl KirokuDesktop {
         self.status_msg = format!("Switching hub -> {}…", self.active_hub_name);
         self.status_is_err = false;
         self.trigger_refresh();
+    }
+
+    /// Header Nuke click: refuses in-use sessions, otherwise arms and then confirms.
+    fn press_nuke(&mut self, session: &SessionItem) {
+        if is_session_protected(session) {
+            self.confirm_nuke_sid = None;
+            self.status_msg = "Cannot nuke active running session".into();
+            self.status_is_err = true;
+        } else if self.confirm_nuke_sid.as_deref() == Some(session.session_id.as_str()) {
+            self.confirm_nuke_sid = None;
+            self.detail_open = false;
+            self.multi_selected.remove(&session.session_id);
+            let _ = self.worker.tx.send(WorkerCmd::NukeSession {
+                hub: self.active_hub_url.clone(),
+                session_id: session.session_id.clone(),
+                query: self.search_query.clone(),
+                agent: self.agent_filter.clone(),
+                repo: self.repo_filter.clone(),
+                collection: self.collection_filter.clone(),
+                burn_window: self.burn_window.clone(),
+            });
+        } else {
+            self.confirm_nuke_sid = Some(session.session_id.clone());
+            self.status_msg = "Click Confirm to nuke session with tombstone".into();
+            self.status_is_err = false;
+        }
+    }
+
+    /// Selected session IDs that may be nuked, and how many selected ones are in use.
+    /// Rows outside the loaded list have no known status here; the worker checks those.
+    fn split_selected_for_nuke(&self) -> (Vec<String>, usize) {
+        let active = active_session_ids();
+        let status: HashMap<&str, &str> = self
+            .sessions
+            .iter()
+            .map(|s| (s.session_id.as_str(), s.status.as_str()))
+            .collect();
+        let nukable: Vec<String> = self
+            .multi_selected
+            .iter()
+            .filter(|id| {
+                let st = status.get(id.as_str()).copied().unwrap_or("");
+                !is_protected_session(id, st, &active)
+            })
+            .cloned()
+            .collect();
+        let protected = self.multi_selected.len() - nukable.len();
+        (nukable, protected)
+    }
+
+    /// Bulk Nuke click: blocks when everything is in use, otherwise arms and then confirms.
+    fn press_bulk_nuke(&mut self) {
+        let (ids, protected) = self.split_selected_for_nuke();
+        let n = ids.len();
+        let skip_note = if protected > 0 {
+            format!(" (skipping {protected} active)")
+        } else {
+            String::new()
+        };
+        if ids.is_empty() {
+            self.confirm_bulk_nuke = false;
+            self.status_msg = "Selected session(s) are currently running — cannot nuke".into();
+            self.status_is_err = true;
+        } else if self.confirm_bulk_nuke {
+            self.multi_selected.clear();
+            self.confirm_bulk_nuke = false;
+            self.detail_open = false;
+            let _ = self.worker.tx.send(WorkerCmd::NukeSessions {
+                hub: self.active_hub_url.clone(),
+                session_ids: ids,
+                skipped: protected,
+                query: self.search_query.clone(),
+                agent: self.agent_filter.clone(),
+                repo: self.repo_filter.clone(),
+                collection: self.collection_filter.clone(),
+                burn_window: self.burn_window.clone(),
+            });
+            self.status_msg = format!("Nuking {n} sessions with tombstones{skip_note}…");
+            self.status_is_err = false;
+        } else {
+            self.confirm_bulk_nuke = true;
+            self.status_msg = format!("Click Confirm to nuke {n} selected sessions{skip_note}");
+            self.status_is_err = false;
+        }
     }
 
     fn select_session(&mut self, idx: usize) {
@@ -1388,31 +1473,20 @@ impl KirokuDesktop {
                 collection: self.collection_filter.clone(),
             });
         }
-        let confirming =
-            self.confirm_nuke_sid.as_deref() == Some(sel_session.session_id.as_str());
-        if ui.button(
-            r_nuk,
-            if confirming { "Confirm" } else { "Nuke" },
-            ButtonVariant::Danger,
-        ) {
-            if confirming {
-                self.confirm_nuke_sid = None;
-                self.detail_open = false;
-                self.multi_selected.remove(&sel_session.session_id);
-                let _ = self.worker.tx.send(WorkerCmd::NukeSession {
-                    hub: self.active_hub_url.clone(),
-                    session_id: sel_session.session_id.clone(),
-                    query: self.search_query.clone(),
-                    agent: self.agent_filter.clone(),
-                    repo: self.repo_filter.clone(),
-                    collection: self.collection_filter.clone(),
-                    burn_window: self.burn_window.clone(),
-                });
-            } else {
-                self.confirm_nuke_sid = Some(sel_session.session_id.clone());
-                self.status_msg = "Click Confirm to nuke session with tombstone".into();
-                self.status_is_err = false;
-            }
+        let nuke_clicked = if is_session_protected(&sel_session) {
+            self.confirm_nuke_sid = None;
+            protected_button(ui, r_nuk, "In Use")
+        } else {
+            let confirming =
+                self.confirm_nuke_sid.as_deref() == Some(sel_session.session_id.as_str());
+            ui.button(
+                r_nuk,
+                if confirming { "Confirm" } else { "Nuke" },
+                ButtonVariant::Danger,
+            )
+        };
+        if nuke_clicked {
+            self.press_nuke(&sel_session);
         }
 
         // In-Session Find Bar (searches ALL events in this session via direct SQLite WAL ABI!)
@@ -2045,7 +2119,16 @@ impl KirokuDesktop {
             );
             let can_combine = count >= 2 && self.active_hub_url == LOCAL_ABI_URI;
             let btn_count = if can_combine { 6 } else { 5 };
-            let bbtns = acts_r.hsplit_equal(btn_count, 5.0);
+            let (nukable, protected) = self.split_selected_for_nuke();
+            let nukable = nukable.len();
+            // A mixed selection needs the longer "Nuke 3 (1 live)" label, so Nuke spans two cells.
+            let mixed = nukable > 0 && protected > 0;
+            let mut bbtns = acts_r.hsplit_equal(btn_count + usize::from(mixed), 5.0);
+            if mixed {
+                let extra = bbtns.remove(btn_count - 1);
+                let nuke = &mut bbtns[btn_count - 2];
+                nuke.w = extra.right() - nuke.x;
+            }
             let mut bi = 0;
 
             if can_combine {
@@ -2134,36 +2217,20 @@ impl KirokuDesktop {
                 });
             }
             bi += 1;
-            let nuke_lbl = if self.confirm_bulk_nuke {
-                format!("Confirm ({count})")
+            let nuke_clicked = if nukable == 0 {
+                self.confirm_bulk_nuke = false;
+                protected_button(ui, bbtns[bi], "In Use")
             } else {
-                format!("Nuke ({count})")
+                let nuke_lbl = match (self.confirm_bulk_nuke, mixed) {
+                    (true, true) => format!("Confirm Nuke {nukable}"),
+                    (true, false) => format!("Confirm ({nukable})"),
+                    (false, true) => format!("Nuke {nukable} ({protected} live)"),
+                    (false, false) => format!("Nuke ({nukable})"),
+                };
+                ui.button(bbtns[bi], &nuke_lbl, ButtonVariant::Danger)
             };
-            if ui.button(bbtns[bi], &nuke_lbl, ButtonVariant::Danger)
-                && !show_popup
-                && !any_dropdown
-            {
-                if self.confirm_bulk_nuke {
-                    let ids: Vec<String> = self.multi_selected.drain().collect();
-                    let n = ids.len();
-                    self.confirm_bulk_nuke = false;
-                    self.detail_open = false;
-                    let _ = self.worker.tx.send(WorkerCmd::NukeSessions {
-                        hub: self.active_hub_url.clone(),
-                        session_ids: ids,
-                        query: self.search_query.clone(),
-                        agent: self.agent_filter.clone(),
-                        repo: self.repo_filter.clone(),
-                        collection: self.collection_filter.clone(),
-                        burn_window: self.burn_window.clone(),
-                    });
-                    self.status_msg = format!("Nuking {n} sessions with tombstones…");
-                    self.status_is_err = false;
-                } else {
-                    self.confirm_bulk_nuke = true;
-                    self.status_msg = format!("Click Confirm to nuke {count} selected sessions");
-                    self.status_is_err = false;
-                }
+            if nuke_clicked && !show_popup && !any_dropdown {
+                self.press_bulk_nuke();
             }
             bi += 1;
             if ui.button(bbtns[bi], "Clear", ButtonVariant::Ghost) && !show_popup && !any_dropdown {
@@ -3575,6 +3642,24 @@ impl KirokuDesktop {
     }
 }
 
+/// Muted stand-in for a Nuke button whose target is in use; clicks only explain why.
+fn protected_button(ui: &mut Ui<'_>, r: Rect, label: &str) -> bool {
+    let c = ui.theme.colors;
+    ui.canvas
+        .fill_rounded_rect(r, ui.theme.radius.sm, c.bg_subtle);
+    ui.canvas
+        .stroke_rounded_rect(r, ui.theme.radius.sm, 1.0, c.border);
+    ui.canvas.draw_text(
+        label,
+        r,
+        TextStyle::Body,
+        TextAlign::Center,
+        true,
+        searchbox::ensure_contrast(c.text_muted, &[c.bg_subtle], 4.5),
+    );
+    ui.clicked(r)
+}
+
 fn quiet_tab_chip(ui: &mut Ui<'_>, r: Rect, label: &str, active: bool) -> bool {
     let c = ui.theme.colors;
     let hov = ui.is_hovered(r);
@@ -4694,6 +4779,63 @@ mod tests {
     fn draw(app: &mut KirokuDesktop) {
         let canvas = Canvas::new(1.0);
         render_one_frame(app, &canvas, &mut HashMap::new(), 804, 600, 1.0);
+    }
+
+    fn session_with_status(id: &str, status: &str) -> SessionItem {
+        SessionItem {
+            status: status.into(),
+            ..session(id, &[])
+        }
+    }
+
+    #[test]
+    fn header_nuke_refuses_a_running_session_even_when_armed() {
+        let (mut app, cmds, _ev) = app();
+        let live = session_with_status("live", "running");
+        app.press_nuke(&live);
+        assert_eq!(app.confirm_nuke_sid, None);
+        assert_eq!(app.status_msg, "Cannot nuke active running session");
+        // Armed while idle, then the session started running again.
+        app.confirm_nuke_sid = Some("live".into());
+        app.press_nuke(&live);
+        assert_eq!(app.confirm_nuke_sid, None);
+        assert!(cmds.try_recv().is_err());
+
+        let idle = session_with_status("idle", "idle");
+        app.press_nuke(&idle);
+        app.press_nuke(&idle);
+        assert!(matches!(cmds.try_recv(), Ok(WorkerCmd::NukeSession { session_id, .. }) if session_id == "idle"));
+    }
+
+    #[test]
+    fn bulk_nuke_dispatches_only_sessions_not_in_use() {
+        let (mut app, cmds, _ev) = app();
+        app.sessions = vec![
+            session_with_status("live", "running"),
+            session_with_status("a", "idle"),
+            session_with_status("b", "completed"),
+        ];
+        app.multi_selected = HashSet::from(["live".to_string()]);
+        app.press_bulk_nuke();
+        assert!(!app.confirm_bulk_nuke);
+        assert_eq!(
+            app.status_msg,
+            "Selected session(s) are currently running — cannot nuke"
+        );
+
+        app.multi_selected.extend(["a".to_string(), "b".to_string()]);
+        app.press_bulk_nuke();
+        assert!(app.confirm_bulk_nuke);
+        assert!(cmds.try_recv().is_err());
+        app.press_bulk_nuke();
+        match cmds.try_recv() {
+            Ok(WorkerCmd::NukeSessions { mut session_ids, skipped, .. }) => {
+                session_ids.sort();
+                assert_eq!((session_ids, skipped), (vec!["a".into(), "b".into()], 1));
+            }
+            _ => panic!("expected a bulk nuke command"),
+        }
+        assert!(app.multi_selected.is_empty() && !app.confirm_bulk_nuke);
     }
 
     #[test]
