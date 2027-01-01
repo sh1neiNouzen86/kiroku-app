@@ -100,7 +100,7 @@ pub fn parse_event(ev: &EventItem, raw_mode: bool, expanded: bool) -> ParsedEven
     }
 }
 
-fn strip_agent_xml_wrappers(raw: &str) -> String {
+pub fn strip_agent_xml_wrappers(raw: &str) -> String {
     // If <USER_REQUEST>...</USER_REQUEST> exists, extract its inner payload directly!
     if let (Some(start), Some(end)) = (raw.find("<USER_REQUEST>"), raw.find("</USER_REQUEST>")) {
         let inner = &raw[start + "<USER_REQUEST>".len()..end];

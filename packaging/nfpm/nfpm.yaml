@@ -1,0 +1,51 @@
+name: "kiroku-app"
+arch: "${NFPM_ARCH}"
+platform: "linux"
+version: "${VERSION}"
+section: "devel"
+priority: "optional"
+maintainer: "sh1neiNouzen86 <sh1neiNouzen86@users.noreply.github.com>"
+description: |
+  Native local and clustered desktop app for Kiroku built on kuro-ui with direct SQLite WAL ABI.
+homepage: "https://github.com/sh1neiNouzen86/kiroku-app"
+license: "MIT"
+
+contents:
+  - src: "${BIN_PATH}"
+    dst: /usr/bin/kiroku-app
+    file_info:
+      mode: 0755
+  - src: "${REPO_ROOT}/share/kiroku-app.desktop"
+    dst: /usr/share/applications/kiroku-app.desktop
+    file_info:
+      mode: 0644
+  - src: "${REPO_ROOT}/share/kiroku-app.svg"
+    dst: /usr/share/icons/hicolor/scalable/apps/kiroku-app.svg
+    file_info:
+      mode: 0644
+  - src: "${REPO_ROOT}/LICENSE"
+    dst: /usr/share/licenses/kiroku-app/LICENSE
+    file_info:
+      mode: 0644
+
+overrides:
+  deb:
+    depends:
+      - libc6
+      - libxkbcommon0
+      - libwayland-client0
+      - libfontconfig1
+      - libfreetype6
+  rpm:
+    depends:
+      - libxkbcommon
+      - wayland-libs-client
+      - fontconfig
+      - freetype
+  archlinux:
+    depends:
+      - glibc
+      - libxkbcommon
+      - wayland
+      - fontconfig
+      - freetype2

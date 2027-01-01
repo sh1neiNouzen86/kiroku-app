@@ -1,6 +1,6 @@
 use kiroku_search::{self as search, Doc, Domain, Field, ParsedQuery};
 use reqwest::blocking::Client;
-use rusqlite::{params, Connection};
+use rusqlite::{params, Connection, OptionalExtension, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::collections::{HashSet, VecDeque};
@@ -68,6 +68,49 @@ pub struct SessionItem {
     pub match_snippet: Option<String>,
     #[serde(default)]
     pub match_count: usize,
+}
+
+/// Comma-separated session IDs that must never be nuked, whatever their status.
+const ACTIVE_SESSION_ENV: &str = "KIROKU_ACTIVE_SESSION_ID";
+
+fn parse_active_ids(raw: &str) -> HashSet<String> {
+    raw.split(',')
+        .map(str::trim)
+        .filter(|id| !id.is_empty())
+        .map(ToString::to_string)
+        .collect()
+}
+
+pub fn active_session_ids() -> HashSet<String> {
+    parse_active_ids(&std::env::var(ACTIVE_SESSION_ENV).unwrap_or_default())
+}
+
+/// Statuses kirokud counts as active.
+const ACTIVE_STATUSES: [&str; 3] = ["running", "waiting_input", "compacting"];
+
+/// In-use sessions cannot be nuked: an active status, or listed in `active_ids`.
+pub fn is_protected_session(session_id: &str, status: &str, active_ids: &HashSet<String>) -> bool {
+    let status = status.trim();
+    ACTIVE_STATUSES.iter().any(|s| status.eq_ignore_ascii_case(s))
+        || active_ids.contains(session_id.trim())
+}
+
+pub fn is_session_protected(session: &SessionItem) -> bool {
+    is_protected_session(&session.session_id, &session.status, &active_session_ids())
+}
+
+fn active_nuke_error(session_id: &str) -> String {
+    format!("Cannot nuke active running session {session_id}")
+}
+
+fn nuke_summary(deleted: usize, skipped: usize) -> String {
+    let plural = |n: usize| if n == 1 { "" } else { "s" };
+    let (d, s) = (plural(deleted), plural(skipped));
+    match (deleted, skipped) {
+        (_, 0) => format!("Nuked {deleted} session{d} with tombstones"),
+        (0, _) => format!("Skipped {skipped} active running session{s} — nothing nuked"),
+        _ => format!("Nuked {deleted} session{d} (skipped {skipped} active running session{s})"),
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -313,11 +356,14 @@ pub enum WorkerCmd {
     FetchDetail {
         hub: String,
         session_id: String,
+        newest_first: bool,
     },
+    /// Next page past `cursor`: newer events, or older ones when `newest_first`.
     FetchMoreEvents {
         hub: String,
         session_id: String,
-        after_seq: i64,
+        cursor: i64,
+        newest_first: bool,
     },
     SearchSessionEvents {
         hub: String,
@@ -375,6 +421,8 @@ pub enum WorkerCmd {
     NukeSessions {
         hub: String,
         session_ids: Vec<String>,
+        /// In-use sessions the UI already left out, added to the reported skip count.
+        skipped: usize,
         query: String,
         agent: String,
         repo: String,
@@ -448,9 +496,12 @@ pub enum WorkerEvent {
     },
     DetailLoaded {
         session_id: String,
+        /// Always ascending by `seq`, whichever end the page was read from.
         events: Vec<EventItem>,
         total_events: usize,
         append: bool,
+        /// The page was read from the end of the session, so `has_more` means older events.
+        newest_first: bool,
         has_more: bool,
         latency_us: u64,
     },
@@ -756,7 +807,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first_sid {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
                 direct_fetch_memories(local_conn.as_ref(), &query, ev_tx);
                 direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
@@ -836,7 +887,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
             } else {
                 let first = do_fetch_sessions(
@@ -854,9 +905,13 @@ fn dispatch_cmd(
                 }
             }
         }
-        WorkerCmd::FetchDetail { hub, session_id } => {
+        WorkerCmd::FetchDetail {
+            hub,
+            session_id,
+            newest_first,
+        } => {
             if hub == LOCAL_ABI_URI {
-                direct_fetch_detail(local_conn.as_ref(), &session_id, None, ev_tx);
+                direct_fetch_detail(local_conn.as_ref(), &session_id, None, newest_first, ev_tx);
             } else {
                 do_fetch_detail(client, token, &hub, &session_id, ev_tx);
             }
@@ -864,10 +919,17 @@ fn dispatch_cmd(
         WorkerCmd::FetchMoreEvents {
             hub,
             session_id,
-            after_seq,
+            cursor,
+            newest_first,
         } => {
             if hub == LOCAL_ABI_URI {
-                direct_fetch_detail(local_conn.as_ref(), &session_id, Some(after_seq), ev_tx);
+                direct_fetch_detail(
+                    local_conn.as_ref(),
+                    &session_id,
+                    Some(cursor),
+                    newest_first,
+                    ev_tx,
+                );
             }
         }
         WorkerCmd::SearchSessionEvents {
@@ -1167,7 +1229,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                         direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                     }
@@ -1179,17 +1241,15 @@ fn dispatch_cmd(
                     }
                 }
             } else {
-                let url = format!(
-                    "{}/v1/sessions/{}?tombstone=true",
-                    hub,
-                    pct_encode(&session_id)
-                );
-                let mut req = client.delete(&url);
-                if let Some(t) = token {
-                    req = req.bearer_auth(t);
-                }
-                match req.send().and_then(|r| r.error_for_status()) {
-                    Ok(_) => {
+                let active = active_session_ids();
+                match remote_nuke_session(client, token, &hub, &session_id, &active) {
+                    Ok(false) => {
+                        let _ = ev_tx.send(WorkerEvent::Toast {
+                            message: format!("Nuke failed: {}", active_nuke_error(&session_id)),
+                            is_error: true,
+                        });
+                    }
+                    Ok(true) => {
                         let _ = ev_tx.send(WorkerEvent::Toast {
                             message: "Session nuked with tombstone".into(),
                             is_error: false,
@@ -1222,6 +1282,7 @@ fn dispatch_cmd(
         WorkerCmd::NukeSessions {
             hub,
             session_ids,
+            mut skipped,
             query,
             agent,
             repo,
@@ -1233,9 +1294,10 @@ fn dispatch_cmd(
             }
             if hub == LOCAL_ABI_URI {
                 match direct_nuke_sessions(&session_ids) {
-                    Ok(deleted) => {
+                    Ok((deleted, newly_active)) => {
+                        skipped += newly_active;
                         let _ = ev_tx.send(WorkerEvent::Toast {
-                            message: format!("Nuked {deleted} sessions with tombstones"),
+                            message: nuke_summary(deleted, skipped),
                             is_error: false,
                         });
                         emit_local_facets_and_counts(local_conn.as_ref(), ev_tx);
@@ -1248,7 +1310,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                         direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                     }
@@ -1262,28 +1324,25 @@ fn dispatch_cmd(
             } else {
                 let mut deleted = 0usize;
                 let mut last_err: Option<String> = None;
+                let active = active_session_ids();
                 for sid in &session_ids {
-                    let url = format!("{}/v1/sessions/{}?tombstone=true", hub, pct_encode(sid));
-                    let mut req = client.delete(&url);
-                    if let Some(t) = token {
-                        req = req.bearer_auth(t);
-                    }
-                    match req.send().and_then(|r| r.error_for_status()) {
-                        Ok(_) => deleted += 1,
-                        Err(e) => last_err = Some(e.to_string()),
+                    match remote_nuke_session(client, token, &hub, sid, &active) {
+                        Ok(true) => deleted += 1,
+                        Ok(false) => skipped += 1,
+                        Err(e) => last_err = Some(e),
                     }
                 }
                 if let Some(err) = last_err {
                     let _ = ev_tx.send(WorkerEvent::Toast {
                         message: format!(
-                            "Nuked {deleted}/{} sessions (error: {err})",
-                            session_ids.len()
+                            "{} (error: {err})",
+                            nuke_summary(deleted, skipped)
                         ),
                         is_error: true,
                     });
                 } else {
                     let _ = ev_tx.send(WorkerEvent::Toast {
-                        message: format!("Nuked {deleted} sessions with tombstones"),
+                        message: nuke_summary(deleted, skipped),
                         is_error: false,
                     });
                 }
@@ -1480,7 +1539,7 @@ fn dispatch_cmd(
                             ev_tx,
                         );
                         if let Some(sid) = first {
-                            direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                            direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                         }
                     }
                     Err(e) => {
@@ -1526,7 +1585,7 @@ fn dispatch_cmd(
                                 ev_tx,
                             );
                             if let Some(sid) = first {
-                                direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                                direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                             }
                             direct_fetch_burn(local_conn.as_ref(), &burn_window, ev_tx);
                         }
@@ -1580,7 +1639,7 @@ fn dispatch_cmd(
                     ev_tx,
                 );
                 if let Some(sid) = first {
-                    direct_fetch_detail(local_conn.as_ref(), &sid, None, ev_tx);
+                    direct_fetch_detail(local_conn.as_ref(), &sid, None, false, ev_tx);
                 }
             }
         }
@@ -1916,24 +1975,44 @@ fn direct_combine_sessions(session_ids: &[String], title: &str) -> Result<(Strin
 }
 
 fn direct_cleanup_scratch(execute: bool) -> Result<(usize, usize), String> {
-    let mut conn = open_local_db()?;
+    direct_cleanup_scratch_on(&mut open_local_db()?, execute, &active_session_ids())
+}
+
+/// Returns `(matched, deleted)`; in-use sessions never match.
+fn direct_cleanup_scratch_on(
+    conn: &mut Connection,
+    execute: bool,
+    active_ids: &HashSet<String>,
+) -> Result<(usize, usize), String> {
+    // Take the write lock before reading status, so no session can start running in between.
+    let behavior = if execute {
+        TransactionBehavior::Immediate
+    } else {
+        TransactionBehavior::Deferred
+    };
+    let tx = conn
+        .transaction_with_behavior(behavior)
+        .map_err(|e| e.to_string())?;
     let matched: Vec<String> = {
-        let mut stmt = conn
+        let mut stmt = tx
             .prepare(
-                "SELECT session_id FROM sessions
+                "SELECT session_id, status FROM sessions
                  WHERE pinned = 0 AND archived = 0
                    AND (cwd LIKE '/tmp%' OR turn_count <= 0 OR (turn_count <= 1 AND tokens_input = 0 AND tokens_output = 0))",
             )
             .map_err(|e| e.to_string())?;
         let mapped = stmt
-            .query_map([], |r| r.get::<_, String>(0))
+            .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))
             .map_err(|e| e.to_string())?;
-        mapped.filter_map(Result::ok).collect()
+        mapped
+            .filter_map(Result::ok)
+            .filter(|(sid, status)| !is_protected_session(sid, status, active_ids))
+            .map(|(sid, _)| sid)
+            .collect()
     };
     if !execute || matched.is_empty() {
         return Ok((matched.len(), 0));
     }
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
     let now = now_ms();
     for sid in &matched {
         tx.execute(
@@ -2192,10 +2271,13 @@ fn direct_fetch_sessions(
     }
 }
 
+/// One page of events in ascending `seq` order: the events after `cursor` (or the first ones), or
+/// with `newest_first` the events before `cursor` (or the last ones).
 fn query_local_detail_page(
     conn_opt: Option<&Connection>,
     session_id: &str,
-    after_seq: Option<i64>,
+    cursor: Option<i64>,
+    newest_first: bool,
     limit: usize,
 ) -> (Vec<EventItem>, usize, bool) {
     let owned;
@@ -2220,15 +2302,20 @@ fn query_local_detail_page(
 
     let mut events = Vec::new();
     let lim_plus = (limit.max(1) + 1) as i64;
-    if let Some(cursor) = after_seq {
-        if let Ok(mut stmt) = conn.prepare(
-            "SELECT seq, event_type, tool_name, file_path, content_text, created_at
-             FROM events
-             WHERE session_id = ?1 AND seq > ?2
-             ORDER BY seq ASC
-             LIMIT ?3",
-        ) {
-            if let Ok(rows) = stmt.query_map(params![session_id, cursor, lim_plus], |r| {
+    let (cmp, dir, start) = if newest_first {
+        ("<", "DESC", i64::MAX)
+    } else {
+        (">", "ASC", i64::MIN)
+    };
+    if let Ok(mut stmt) = conn.prepare(&format!(
+        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
+         FROM events
+         WHERE session_id = ?1 AND seq {cmp} ?2
+         ORDER BY seq {dir}
+         LIMIT ?3"
+    )) {
+        if let Ok(rows) =
+            stmt.query_map(params![session_id, cursor.unwrap_or(start), lim_plus], |r| {
                 Ok(EventItem {
                     seq: r.get(0)?,
                     event_type: r.get(1)?,
@@ -2237,27 +2324,8 @@ fn query_local_detail_page(
                     content_text: r.get(4)?,
                     created_at: r.get(5)?,
                 })
-            }) {
-                events = rows.filter_map(Result::ok).collect();
-            }
-        }
-    } else if let Ok(mut stmt) = conn.prepare(
-        "SELECT seq, event_type, tool_name, file_path, content_text, created_at
-         FROM events
-         WHERE session_id = ?1
-         ORDER BY seq ASC
-         LIMIT ?2",
-    ) {
-        if let Ok(rows) = stmt.query_map(params![session_id, lim_plus], |r| {
-            Ok(EventItem {
-                seq: r.get(0)?,
-                event_type: r.get(1)?,
-                tool_name: r.get(2)?,
-                file_path: r.get(3)?,
-                content_text: r.get(4)?,
-                created_at: r.get(5)?,
             })
-        }) {
+        {
             events = rows.filter_map(Result::ok).collect();
         }
     }
@@ -2266,27 +2334,32 @@ fn query_local_detail_page(
     if has_more {
         events.truncate(limit);
     }
+    if newest_first {
+        events.reverse();
+    }
     (events, total, has_more)
 }
 
 fn query_local_detail_inner(conn_opt: Option<&Connection>, session_id: &str) -> Vec<EventItem> {
-    query_local_detail_page(conn_opt, session_id, None, EVENTS_PAGE_SIZE).0
+    query_local_detail_page(conn_opt, session_id, None, false, EVENTS_PAGE_SIZE).0
 }
 
 fn direct_fetch_detail(
     conn_opt: Option<&Connection>,
     session_id: &str,
-    after_seq: Option<i64>,
+    cursor: Option<i64>,
+    newest_first: bool,
     tx: &Sender<WorkerEvent>,
 ) {
     let start = Instant::now();
     let (events, total_events, has_more) =
-        query_local_detail_page(conn_opt, session_id, after_seq, EVENTS_PAGE_SIZE);
+        query_local_detail_page(conn_opt, session_id, cursor, newest_first, EVENTS_PAGE_SIZE);
     let _ = tx.send(WorkerEvent::DetailLoaded {
         session_id: session_id.to_string(),
         events,
         total_events,
-        append: after_seq.is_some(),
+        append: cursor.is_some(),
+        newest_first,
         has_more,
         latency_us: start.elapsed().as_micros() as u64,
     });
@@ -2519,14 +2592,34 @@ fn direct_fetch_pricing(tx: &Sender<WorkerEvent>) {
     });
 }
 
-fn direct_nuke_sessions_on(conn: &mut Connection, session_ids: &[String]) -> Result<usize, String> {
+/// Nukes every session not in use and returns `(deleted, skipped)`.
+fn direct_nuke_sessions_on(
+    conn: &mut Connection,
+    session_ids: &[String],
+    active_ids: &HashSet<String>,
+) -> Result<(usize, usize), String> {
     if session_ids.is_empty() {
-        return Ok(0);
+        return Ok((0, 0));
     }
-    let tx = conn.transaction().map_err(|e| e.to_string())?;
+    // Take the write lock before reading status, so no session can start running in between.
+    let tx = conn
+        .transaction_with_behavior(TransactionBehavior::Immediate)
+        .map_err(|e| e.to_string())?;
     let now = now_ms();
-    let mut deleted = 0usize;
+    let (mut deleted, mut skipped) = (0usize, 0usize);
     for session_id in session_ids {
+        let status: Option<String> = tx
+            .query_row(
+                "SELECT status FROM sessions WHERE session_id = ?1",
+                params![session_id],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|e| e.to_string())?;
+        if is_protected_session(session_id, status.as_deref().unwrap_or(""), active_ids) {
+            skipped += 1;
+            continue;
+        }
         tx.execute(
             "INSERT OR REPLACE INTO session_tombstones (session_id, nuked_at, reason) VALUES (?1, ?2, 'kiroku-app')",
             params![session_id, now],
@@ -2541,16 +2634,65 @@ fn direct_nuke_sessions_on(conn: &mut Connection, session_ids: &[String]) -> Res
             .map_err(|e| e.to_string())?;
     }
     tx.commit().map_err(|e| e.to_string())?;
-    Ok(deleted)
+    Ok((deleted, skipped))
 }
 
-fn direct_nuke_sessions(session_ids: &[String]) -> Result<usize, String> {
+fn direct_nuke_sessions(session_ids: &[String]) -> Result<(usize, usize), String> {
     let mut conn = open_local_db()?;
-    direct_nuke_sessions_on(&mut conn, session_ids)
+    direct_nuke_sessions_on(&mut conn, session_ids, &active_session_ids())
+}
+
+fn direct_nuke_session_on(
+    conn: &mut Connection,
+    session_id: &str,
+    active_ids: &HashSet<String>,
+) -> Result<(), String> {
+    match direct_nuke_sessions_on(conn, &[session_id.to_string()], active_ids)? {
+        (_, 0) => Ok(()),
+        _ => Err(active_nuke_error(session_id)),
+    }
 }
 
 fn direct_nuke_session(session_id: &str) -> Result<(), String> {
-    direct_nuke_sessions(&[session_id.to_string()]).map(|_| ())
+    direct_nuke_session_on(&mut open_local_db()?, session_id, &active_session_ids())
+}
+
+/// Nukes a session on a remote hub; `Ok(false)` means it is in use and was left alone.
+/// The hub's current status is read first, and the delete is not sent if that fails.
+fn remote_nuke_session(
+    client: &Client,
+    token: Option<&str>,
+    hub: &str,
+    session_id: &str,
+    active_ids: &HashSet<String>,
+) -> Result<bool, String> {
+    #[derive(Deserialize)]
+    struct Row {
+        status: String,
+    }
+    #[derive(Deserialize)]
+    struct Resp {
+        session: Row,
+    }
+    if is_protected_session(session_id, "", active_ids) {
+        return Ok(false);
+    }
+    let url = format!("{hub}/v1/sessions/{}", pct_encode(session_id));
+    let send = |mut req: reqwest::blocking::RequestBuilder| {
+        if let Some(t) = token {
+            req = req.bearer_auth(t);
+        }
+        req.send().and_then(|r| r.error_for_status())
+    };
+    let current = send(client.get(&url))
+        .and_then(|r| r.json::<Resp>())
+        .map_err(|e| format!("could not check session status: {e}"))?;
+    if is_protected_session(session_id, &current.session.status, active_ids) {
+        return Ok(false);
+    }
+    send(client.delete(format!("{url}?tombstone=true")))
+        .map(|_| true)
+        .map_err(|e| e.to_string())
 }
 
 fn direct_delete_memory(memory_id: &str) -> Result<(), String> {
@@ -2924,6 +3066,7 @@ fn do_fetch_detail(
                 events: parsed.events,
                 total_events: total,
                 append: false,
+                newest_first: false,
                 has_more: false,
                 latency_us: start.elapsed().as_micros() as u64,
             });
@@ -3172,7 +3315,8 @@ mod tests {
                  agent_kind TEXT NOT NULL,
                  repo_id TEXT,
                  collection TEXT,
-                 archived INTEGER NOT NULL DEFAULT 0
+                 archived INTEGER NOT NULL DEFAULT 0,
+                 status TEXT NOT NULL DEFAULT 'idle'
              );
              CREATE TABLE events (event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
              CREATE VIRTUAL TABLE events_fts USING fts5(event_id, session_id, content_text);
@@ -3184,10 +3328,10 @@ mod tests {
              CREATE TABLE memories (memory_id TEXT PRIMARY KEY);
              INSERT INTO repos VALUES ('r1', 'Work'), ('r2', 'probe');
              INSERT INTO sessions VALUES
-                 ('c1', 'codex', 'r1', NULL, 0),
-                 ('c2', 'codex', 'r1', NULL, 0),
-                 ('a1', 'antigravity', 'r1', NULL, 0),
-                 ('p1', 'pi', 'r2', NULL, 0);
+                 ('c1', 'codex', 'r1', NULL, 0, 'idle'),
+                 ('c2', 'codex', 'r1', NULL, 0, 'completed'),
+                 ('a1', 'antigravity', 'r1', NULL, 0, 'running'),
+                 ('p1', 'pi', 'r2', NULL, 0, 'error');
              INSERT INTO events VALUES ('e1', 'c1'), ('e2', 'a1');
              INSERT INTO events_fts VALUES ('e1', 'c1', 'kiroku'), ('e2', 'a1', 'kiroku');
              INSERT INTO memories VALUES ('m1');",
@@ -3210,8 +3354,9 @@ mod tests {
             other => panic!("unexpected event: {other:?}"),
         }
 
-        let deleted = direct_nuke_sessions_on(&mut conn, &["c1".into(), "c2".into()]).unwrap();
-        assert_eq!(deleted, 2);
+        let ids = ["c1".into(), "a1".into(), "c2".into()];
+        let counts = direct_nuke_sessions_on(&mut conn, &ids, &HashSet::new()).unwrap();
+        assert_eq!(counts, (2, 1));
 
         emit_local_facets_and_counts(Some(&conn), &tx);
         let after = match rx.recv().unwrap() {
@@ -3231,6 +3376,95 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM session_tombstones", [], |r| r.get(0))
             .unwrap();
         assert_eq!(tombstones, 2);
+    }
+
+    #[test]
+    fn protects_running_and_listed_sessions() {
+        let none = HashSet::new();
+        for status in ["running", "RUNNING", " Running ", "waiting_input", "compacting"] {
+            assert!(is_protected_session("s", status, &none), "{status:?}");
+        }
+        for status in ["idle", "completed", "error", ""] {
+            assert!(!is_protected_session("s", status, &none), "{status:?}");
+        }
+        assert!(is_protected_session("pi:a", "idle", &parse_active_ids(" pi:a ")));
+        let list = parse_active_ids("pi:a, pi:b,,");
+        assert!(is_protected_session("pi:b", "completed", &list));
+        assert!(!is_protected_session("pi:c", "idle", &list));
+        assert!(!is_protected_session("", "idle", &list));
+    }
+
+    #[test]
+    fn nuke_summary_reports_skipped_sessions() {
+        assert_eq!(nuke_summary(2, 0), "Nuked 2 sessions with tombstones");
+        assert_eq!(nuke_summary(3, 1), "Nuked 3 sessions (skipped 1 active running session)");
+        assert_eq!(nuke_summary(0, 1), "Skipped 1 active running session — nothing nuked");
+    }
+
+    fn nuke_db() -> Connection {
+        let conn = Connection::open_in_memory().unwrap();
+        conn.execute_batch(
+            "CREATE TABLE sessions (
+                 session_id TEXT PRIMARY KEY, status TEXT NOT NULL, cwd TEXT DEFAULT '/tmp/x',
+                 pinned INTEGER DEFAULT 0, archived INTEGER DEFAULT 0, turn_count INTEGER DEFAULT 0,
+                 tokens_input INTEGER DEFAULT 0, tokens_output INTEGER DEFAULT 0
+             );
+             CREATE TABLE events (event_id TEXT PRIMARY KEY, session_id TEXT NOT NULL);
+             CREATE VIRTUAL TABLE events_fts USING fts5(event_id, session_id, content_text);
+             CREATE TABLE session_tombstones (
+                 session_id TEXT PRIMARY KEY, nuked_at INTEGER NOT NULL, reason TEXT
+             );
+             INSERT INTO sessions (session_id, status)
+                 VALUES ('live', 'running'), ('mine', 'idle'), ('old', 'completed');
+             INSERT INTO events SELECT 'e-' || session_id, session_id FROM sessions;
+             INSERT INTO events_fts SELECT 'e-' || session_id, session_id, 'x' FROM sessions;",
+        )
+        .unwrap();
+        conn
+    }
+
+    fn ids_in(conn: &Connection, table: &str) -> Vec<String> {
+        conn.prepare(&format!("SELECT session_id FROM {table} ORDER BY session_id"))
+            .unwrap()
+            .query_map([], |r| r.get(0))
+            .unwrap()
+            .map(Result::unwrap)
+            .collect()
+    }
+
+    #[test]
+    fn single_nuke_refuses_sessions_in_use() {
+        let mut conn = nuke_db();
+        let active = parse_active_ids("mine");
+        let live = ["live".to_string()];
+        assert_eq!(direct_nuke_sessions_on(&mut conn, &live, &active), Ok((0, 1)));
+        for sid in ["live", "mine"] {
+            let err = direct_nuke_session_on(&mut conn, sid, &active).unwrap_err();
+            assert_eq!(err, format!("Cannot nuke active running session {sid}"));
+        }
+        for table in ["sessions", "events", "events_fts"] {
+            assert_eq!(ids_in(&conn, table), ["live", "mine", "old"], "{table}");
+        }
+        assert!(ids_in(&conn, "session_tombstones").is_empty());
+        direct_nuke_session_on(&mut conn, "old", &active).unwrap();
+        assert_eq!(ids_in(&conn, "session_tombstones"), ["old"]);
+    }
+
+    #[test]
+    fn bulk_nuke_and_cleanup_skip_sessions_in_use() {
+        let active = parse_active_ids("mine");
+        let all = ["live", "mine", "old"].map(String::from);
+        let mut nuked = nuke_db();
+        assert_eq!(direct_nuke_sessions_on(&mut nuked, &all, &active), Ok((1, 2)));
+        let mut cleaned = nuke_db();
+        assert_eq!(direct_cleanup_scratch_on(&mut cleaned, false, &active), Ok((1, 0)));
+        assert_eq!(direct_cleanup_scratch_on(&mut cleaned, true, &active), Ok((1, 1)));
+        for conn in [&nuked, &cleaned] {
+            for table in ["sessions", "events", "events_fts"] {
+                assert_eq!(ids_in(conn, table), ["live", "mine"], "{table}");
+            }
+            assert_eq!(ids_in(conn, "session_tombstones"), ["old"]);
+        }
     }
 
     #[test]
@@ -3365,5 +3599,35 @@ mod tests {
         let facets = query_local_facets_inner(Some(&conn));
         assert_eq!(facets.tags, [("ui".to_string(), 2), ("Foo Bar".to_string(), 1)]);
         assert_eq!(facets.memory_tags, [("ui".to_string(), 1)]);
+    }
+
+    #[test]
+    fn detail_pages_read_from_either_end_without_gaps() {
+        let conn = search_db();
+        conn.execute_batch(
+            "WITH RECURSIVE n(i) AS (SELECT 0 UNION ALL SELECT i + 1 FROM n WHERE i < 149)
+             INSERT INTO events (session_id, seq, event_type, content_text)
+                 SELECT 'long', i, 'user', 'event ' || i FROM n;",
+        )
+        .unwrap();
+        for (newest_first, expected) in [
+            (false, [(0, 59, true), (60, 119, true), (120, 149, false)]),
+            (true, [(90, 149, true), (30, 89, true), (0, 29, false)]),
+        ] {
+            let mut cursor = None;
+            for (first, last, more) in expected {
+                let (events, total, has_more) = query_local_detail_page(
+                    Some(&conn),
+                    "long",
+                    cursor,
+                    newest_first,
+                    EVENTS_PAGE_SIZE,
+                );
+                let seqs: Vec<i64> = events.iter().map(|e| e.seq).collect();
+                assert_eq!(seqs, (first..=last).collect::<Vec<_>>());
+                assert_eq!((total, has_more), (150, more));
+                cursor = Some(if newest_first { first } else { last });
+            }
+        }
     }
 }
